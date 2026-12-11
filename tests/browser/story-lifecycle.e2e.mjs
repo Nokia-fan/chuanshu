@@ -78,6 +78,15 @@ test('story list rename/delete/trash/restore and current-story delete are reacha
     page = await context.newPage();
     page.on('pageerror', (error) => browserErrors.push(`pageerror: ${error.message}`));
     page.on('console', (message) => { if (message.type() === 'error') browserErrors.push(`console: ${message.text()}`); });
+    const completedEmptyDeletes = [];
+    const deletePath = '/api/v1/stories/' + encodeURIComponent(storyId);
+    page.on('response', (response) => {
+      const method = response.request().method();
+      const pathname = new URL(response.url()).pathname;
+      if (method === 'DELETE' && pathname === deletePath && response.status() === 204) {
+        completedEmptyDeletes.push({ method, path: pathname, responseStatus: response.status() });
+      }
+    });
     page.on('requestfailed', (request) => failedRequests.push(request));
     await page.addInitScript(({ currentWorkspaceId, currentStoryId }) => {
       localStorage.setItem('cs-last-workspace', currentWorkspaceId);
@@ -153,15 +162,14 @@ test('story list rename/delete/trash/restore and current-story delete are reacha
     assert.ok(deleted.deleted_at, 'soft delete persists a deletion timestamp');
     result.steps.push({ name: 'current story delete clears selection', revision: deleted.revision, deletedAt: deleted.deleted_at });
 
-    await page.waitForTimeout(100);
-    const completedEmptyDeletes = [];
+
     for (const request of failedRequests) {
       const response = await request.response().catch(() => null);
       const responseStatus = response?.status() ?? null;
       const url = new URL(request.url());
-        if ((request.method() === 'DELETE' && responseStatus === 204)) {
-          // Normal closure for DELETE
-          completedEmptyDeletes.push({ method: request.method(), path: url.pathname, responseStatus, browserError: request.failure()?.errorText || '' });
+        if (request.method() === 'DELETE' && url.pathname === deletePath && responseStatus === 204) {
+          // Some browsers also emit requestfailed after an empty 204 response.
+          continue;
         } else if (url.pathname === '/api/v1/events' && request.failure()?.errorText?.includes('net::ERR_ABORTED') && responseStatus === 200) {
           // SSE reconnect, ignore
         } else {
