@@ -80,7 +80,7 @@ function compactCharacter(character) {
       ...(character.variable?.intimacy != null ? { intimacy: clone(character.variable.intimacy) } : {}),
       ...(character.variable?.socialIdentity ? { socialIdentity: text(character.variable.socialIdentity, 240) } : {}),
       ...(character.variable?.residentLocation ? { residentLocation: cleanObject(character.variable.residentLocation) } : {}),
-      ...(Array.isArray(character.variable?.memories) ? { memories: character.variable.memories.map((item) => ({ id: String(item?.id || ''), text: text(item?.text ?? item, 240) })) } : {}),
+      ...(Array.isArray(character.variable?.memories) ? { memories: character.variable.memories.map((item) => ({ id: String(item?.id || ''), text: text(item?.text ?? item, 60000) })) } : {}),
       ...(Array.isArray(character.variable?.effects) ? { effects: cleanObject(character.variable.effects) } : {}),
       ...(Array.isArray(character.variable?.development) ? { development: cleanObject(character.variable.development) } : {}),
       ...(character.variable?.sceneActivity ? { sceneActivity: cleanObject(character.variable.sceneActivity) } : {}),
@@ -109,7 +109,7 @@ function runtimeCharacter(character){
   if(Array.isArray(variable.memories)){
     variable.memories=variable.memories.map((item)=>{
       if(typeof item==='string')return item;
-      return {id:String(item?.id||''),text:text(item?.text??item?.content??item?.summary??'',300)};
+      return {id:String(item?.id||''),text:text(item?.text??item?.content??item?.summary??'',60000)};
     });
   }
   return {
@@ -185,7 +185,7 @@ export function buildStoryContext({ world, cursor, action = '', sourceText = '',
     records: collectionEntries(world.records, cursor).slice(-24).map((entry) => cleanObject(entry)),
     world_memories: (world.character_policy === 'rumu-runtime-v2' ? memoryView.worldMemories : worldMemories).map((item) => {
       if (typeof item === 'string') return item;
-      return { id: String(item?.id || ''), text: text(item?.text ?? item?.content ?? item?.summary ?? '', 300) };
+      return { id: String(item?.id || ''), text: text(item?.text ?? item?.content ?? item?.summary ?? '', 60000) };
     }),
     memory_compression: { scopes: memoryView.validScopes },
     memory_config: cleanObject(world.memoryConfig || {}),

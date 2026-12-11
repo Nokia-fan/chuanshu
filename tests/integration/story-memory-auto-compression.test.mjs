@@ -176,7 +176,7 @@ test('new stories persist enabled defaults and auto compression omits max_tokens
 
     const userMessage = (body.messages || []).find((m) => m && m.role === 'user');
     const rawContent = typeof userMessage?.content === 'string' ? userMessage.content : '';
-    const prefix = '请将以下小说世界记忆与角色记忆数据记录压缩提炼为长期摘要：\n';
+    const prefix = '压缩以下记忆，直接返回压缩后的事实：\n';
     const suffix = '\n\n【输出硬性契约规范】';
     const startIdx = rawContent.indexOf(prefix);
     const endIdx = rawContent.indexOf(suffix);
@@ -593,7 +593,7 @@ test('auto-apply succeeds when tail memories appended; rejects when old prefix m
   );
 });
 
-test('overlong summary is rejected without losing original raw memories', async (t) => {
+test('overlong indivisible fact is rejected without losing original raw memories', async (t) => {
   const ctx = await startBrowserTestRuntime();
   t.after(() => ctx.cleanup());
   const r = ctx.runtime, owner = r.ownerId;
@@ -622,8 +622,8 @@ test('overlong summary is rejected without losing original raw memories', async 
   r.provider.request = async () => {
     providerCalls += 1;
     return ({
-    // 两条各 250 字，合计 500 字，超过 400 字目标。
-    content: JSON.stringify({ scopes: [{ key: 'world', summary: ['超'.repeat(250), '长'.repeat(250)] }] }),
+    // 无法保留任何完整事实时，不要用半句话覆盖原始记忆。
+    content: JSON.stringify({ scopes: [{ key: 'world', summary: ['超'.repeat(500)] }] }),
     finish_reason: 'stop',
     usage: { input_tokens: 10, output_tokens: 20 }
     });
@@ -1018,4 +1018,76 @@ test('incremental compression of existing summary + new tail when memories excee
   const inputEntries = plan.sources[0].entries;
   assert.ok(inputEntries.some((e) => e.text.includes('【既有长期世界记忆】')));
   assert.ok(inputEntries.some((e) => e.text.includes('【w】')));
+});
+
+test('single-entry threshold and second pass count the effective text, including Unicode',async t=>{
+  const ctx=await startBrowserTestRuntime();
+  t.after(()=>ctx.cleanup());
+  const r=ctx.runtime, owner=r.ownerId;
+  const workspace=await r.library.createWorkspace(owner,{name:'按字数压缩'});
+  const imported=await r.documents.importText(owner,workspace.id,{title:'渡口',text:'第一章\n渡船靠岸。'});
+  const connection=await r.connections.save(owner,{name:'模拟',provider:'test',base_url:'http://127.0.0.1:9/v1',chat_model:'synthetic',api_key:'test-only'});
+  await r.connections.setActive(owner,connection.id);
+  const config={world:{enabled:true,trigger_chars:200,target_chars:100},personal:{enabled:true,trigger_chars:200,target_chars:100}};
+  const raw='甲'.repeat(199)+'🌲';
+  const story=await r.stories.create(owner,{workspace_id:workspace.id,document_id:imported.document.id,start_chapter_index:0,characters:[],world:{memories:[raw],memoryConfig:{auto_compress:config}}});
+  const calls=[];
+  r.provider.request=async options=>{
+    calls.push(options.messages.at(-1).content);
+    return {content:JSON.stringify({scopes:[{key:'world',memories:['乙'.repeat(99)+'。','多出的次要信息。']}]}),finish_reason:'stop',usage:{input_tokens:1,output_tokens:1}};
+  };
+  const scheduled=await r.storyMemory.scheduleAutoCompress(owner,story.id);
+  let job;
+  for(let n=0;n<120;n++){
+    job=await r.jobs.get(owner,scheduled.job_id);
+    if(['failed','ready'].includes(job.status))break;
+    await delay(20);
+  }
+  assert.equal(job.status,'ready',JSON.stringify(job.error));
+  assert.equal(job.result.summary_chars,100);
+  const fresh=await r.stories.get(owner,story.id);
+  assert.equal(fresh.revision,story.revision);
+  assert.deepEqual(fresh.state.world.memories,[raw]);
+  const view=buildStoryContext({world:fresh.state.world,cursor:fresh.state.cursor});
+  assert.equal(view.context.world_memories[0].text,'乙'.repeat(99)+'。');
+  assert.ok(!view.serialized.includes(raw));
+  assert.match(calls[0],/"target_chars":100/);
+  const world=fresh.state.world;
+  world.memories.push('丙'.repeat(99));
+  assert.equal(planAutoCompression({world,config}),null);
+  world.memories.push('🌲');
+  const next=planAutoCompression({world,config});
+  assert.equal(next.plannedScopes[0].source_count,3);
+  assert.ok(!JSON.stringify(next.sources).includes(raw));
+  const personal=planAutoCompression({world:{characters:[{id:'one',variable:{memories:[raw]}}]},config});
+  assert.equal(personal.plannedScopes[0].key,'character:one');
+  assert.equal(calls.length,1);
+});
+test('place editor persists new places, rename, description, duplicate handling and deletion',async t=>{
+  const ctx=await startBrowserTestRuntime();
+  t.after(()=>ctx.cleanup());
+  const r=ctx.runtime, owner=r.ownerId;
+  const workspace=await r.library.createWorkspace(owner,{name:'地点编辑'});
+  const imported=await r.documents.importText(owner,workspace.id,{title:'车站',text:'第一章\n月台上有一盏灯。'});
+  let story=await r.stories.create(owner,{workspace_id:workspace.id,document_id:imported.document.id,start_chapter_index:0,characters:[],world:{location:{path:['月台']},locationRegistry:[{id:'stop',name:'月台',source:'manual'}]}});
+  const edit=async patch=>{
+    story=await r.stories.edit(owner,story.id,{base_revision:story.revision,target:'place_memory',patch});
+    story=await r.stories.get(owner,story.id);
+    return story.state.world;
+  };
+  let world=await edit({op:'create',name:'候车厅',parent:['车站'],description:'窗外有银杏。'});
+  const item=world.placeMemory.entries.find(row=>row.path.at(-1)==='候车厅');
+  assert.ok(item.favorite);
+  await assert.rejects(edit({op:'create',name:'候车厅',parent:['车站']}),e=>e.code==='duplicate_place');
+  world=await edit({op:'update',id:item.id,name:'候车室',description:'朝南。'});
+  assert.equal(world.placeMemory.entries.find(row=>row.id===item.id).description,'朝南。');
+  const here=world.placeMemory.entries.find(row=>row.path.at(-1)==='月台');
+  world=await edit({op:'update',id:here.id,name:'一号月台',description:'灯已熄灭。'});
+  assert.deepEqual(world.location.path,['一号月台']);
+  assert.deepEqual(world.player.location.path,world.location.path);
+  assert.equal(world.locationRegistry[0].name,'一号月台');
+  await assert.rejects(edit({op:'delete',id:here.id}),e=>e.code==='current_place');
+  world=await edit({op:'delete',id:item.id});
+  assert.ok(!world.placeMemory.entries.some(row=>row.id===item.id));
+  assert.equal(world.placeMemory.entries[0].description,'灯已熄灭。');
 });

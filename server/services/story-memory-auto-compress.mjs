@@ -149,7 +149,7 @@ export function planAutoCompression({
   cursor = {},
   config = {},
   derivedScopes = {},
-  maxBatchChars = 20000
+  maxBatchChars = 60000
 } = {}) {
   const normConfig = normalizeAutoCompressConfig(config);
   if (!normConfig.world.enabled && !normConfig.personal.enabled) {
@@ -176,7 +176,7 @@ export function planAutoCompression({
     if (existingMatches) {
       const tail = entries.slice(existing.source_count);
       const tailChars = textCharacters(tail);
-      if (tailChars >= normConfig.world.trigger_chars && tail.length >= 1) {
+      if (tailChars + textCharacters(existing.summary) >= normConfig.world.trigger_chars && tail.length >= 1) {
         const batchTail = takeEntriesUpToChars(tail, maxBatchChars);
         const sourceCount = existing.source_count + batchTail.length;
         const sourceHash = digest(canonicalJson(entries.slice(0, sourceCount)));
@@ -206,7 +206,7 @@ export function planAutoCompression({
       }
     } else {
       const totalChars = textCharacters(entries);
-      if (totalChars >= normConfig.world.trigger_chars && entries.length >= 2) {
+      if (totalChars >= normConfig.world.trigger_chars && entries.length >= 1) {
         const batchEntries = takeEntriesUpToChars(entries, maxBatchChars);
         const sourceCount = batchEntries.length;
         const sourceHash = digest(canonicalJson(entries.slice(0, sourceCount)));
@@ -253,7 +253,7 @@ export function planAutoCompression({
       if (existingMatches) {
         const tail = entries.slice(existing.source_count);
         const tailChars = textCharacters(tail);
-        if (tailChars >= normConfig.personal.trigger_chars && tail.length >= 1) {
+        if (tailChars + textCharacters(existing.summary) >= normConfig.personal.trigger_chars && tail.length >= 1) {
           const batchTail = takeEntriesUpToChars(tail, maxBatchChars);
           const sourceCount = existing.source_count + batchTail.length;
           const sourceHash = digest(canonicalJson(entries.slice(0, sourceCount)));
@@ -284,7 +284,7 @@ export function planAutoCompression({
         }
       } else {
         const totalChars = textCharacters(entries);
-        if (totalChars >= normConfig.personal.trigger_chars && entries.length >= 2) {
+        if (totalChars >= normConfig.personal.trigger_chars && entries.length >= 1) {
           const batchEntries = takeEntriesUpToChars(entries, maxBatchChars);
           const sourceCount = batchEntries.length;
           const sourceHash = digest(canonicalJson(entries.slice(0, sourceCount)));

@@ -1724,14 +1724,16 @@ export class StoryService {
       segment_navigation:{chapters:{},anchor:{chapter_id:chapter.id,source_revision:document.source_revision,branch_id:branchId,chapter_entry_elapsed:0,segment_entry_elapsed:0,current_segment_id:null},triggered:[],receipts:[]},branch_id:branchId,artifact_pins:pinnedArtifacts,settings:{advance_mode:'auto',step_mode:stepMode,advance_chars:sourceWindowChars,advance_paragraphs:advanceParagraphs,context_budget_tokens:24000,history_turns:5,max_output_tokens:0},settings_revision:1,generation_epoch:0,turn_navigation:{version:1,active_turn_id:null,active_turn_revision_id:null},world
     };
     const revisionId=randomUUID();
+    const roleGuards=await this.#appendWorkspaceRoles(ownerId,workspace.id,document.id,world,payload.workspace_roles,branchId,revisionId);
     const stateJson=canonicalJson(state);
     const hash=sha256(stateJson);
     const stamp=now();
     await this.db.batch([
+      ...roleGuards,
       {sql:'INSERT INTO sessions(id,owner_id,workspace_id,document_id,source_version_id,current_branch_id,status,generation_epoch,created_at,updated_at) VALUES(?,?,?,?,?,? ,\'active\',0,?,?)',params:[sessionId,ownerId,workspace.id,document.id,sourceVersion.id,branchId,stamp,stamp]},
       {sql:'INSERT INTO session_revisions(id,session_id,branch_id,revision,parent_revision_id,kind,state_json,canonical_hash,created_at) VALUES(?,?,?,0,NULL,\'initial\',?,?,?)',params:[revisionId,sessionId,branchId,stateJson,hash,stamp]},
       {sql:'UPDATE sessions SET current_revision_id=? WHERE id=?',params:[revisionId,sessionId]}
-    ]);
+    ]).catch(error=>{if(roleGuards.length && error.code==='EXPECT_CHANGES')throw new HttpError(409,'workspace_role_changed','工作区角色已变化，请重新选择。');throw error;});
     const created=await this.db.get('SELECT * FROM sessions WHERE id=?',[sessionId]);
     return this.#project(created,{...state,revision:0,revision_id:revisionId,state_hash:hash});
   }
@@ -2878,7 +2880,7 @@ export class StoryService {
       if(('enabled' in patch && typeof patch.enabled!=='boolean') || ('favorite' in patch && typeof patch.favorite!=='boolean')
         || ('retentionTurns' in patch && (!Number.isInteger(patch.retentionTurns)||patch.retentionTurns<1||patch.retentionTurns>999)))
         throw new HttpError(400,'invalid_place_setting','地点保留期限须为 1 到 999 个回合，开关和收藏须为布尔值。');
-      if(!rememberPlaces(next.world,{patch,references:locationReferences}))throw new HttpError(409,'place_missing','这条地点记录已过期。');
+      if(!rememberPlaces(next.world,{patch,references:locationReferences,synchronize:synchronizeLocationPathReferences}))throw new HttpError(409,'place_missing','这条地点记录已过期。');
       editFieldDiff.push({path:'world.placeMemory',before:clone(story.state.world.placeMemory||null),after:clone(next.world.placeMemory)});
     }else if(target==='settings'){
       if(patch.step_mode!=null) next.settings.step_mode = patch.step_mode === 'paragraphs' ? 'paragraphs' : 'chars';
@@ -2935,7 +2937,7 @@ export class StoryService {
     if(target==='assistant_clear')receiptStatement=()=>({sql:"UPDATE jobs SET status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END,cancel_requested=1,updated_at=? WHERE owner_id=? AND idempotency_scope=? AND status IN ('queued','running','validating')",params:[now(),ownerId,`story-assistant:${sessionId}:${String(patch?.thread_id||'main')}`]});
     try {
       const saved = await this.#saveRevision(ownerId,story,next,'manual_edit',story.current_branch_id,{observationIds:pendingObservationIds,revisionId,receiptStatement});
-      if (target === 'world' && Object.hasOwn(patch, 'memoryConfig')) {
+      if ((target === 'world' && (Object.hasOwn(patch, 'memoryConfig') || Object.hasOwn(patch, 'memories'))) || (target === 'character' && patch.variable?.memories) || target === 'add_character') {
         this.storyMemory?.scheduleAutoCompress?.(ownerId, sessionId)?.catch?.(() => {});
       }
       return saved;
@@ -3100,6 +3102,53 @@ export class StoryService {
     return {source_revision_id:source.current_revision_id,characters:this.transferCast(source).map(row=>row.label)};
   }
 
+  async #appendWorkspaceRoles(ownerId,workspaceId,documentId,world,refs,branchId,revisionId) {
+    if(refs==null || (Array.isArray(refs)&&!refs.length))return [];
+    if(!Array.isArray(refs) || refs.length+world.characters.length>100)
+      throw new HttpError(400,'character_limit','单个故事最多加入 100 名角色。');
+    const norm=value=>String(value||'').normalize('NFC').trim().toLocaleLowerCase();
+    const names=new Set(world.characters.map(c=>norm(c.fixed?.name||c.name)));
+    const guards=[];
+    for(const ref of refs){
+      const {card,guard,origin}=await this.cards.prepareWorkspaceRole(ownerId,workspaceId,documentId,ref);
+      const name=String(card.fixed.name).trim();
+      if(!name || names.has(norm(name)))throw new HttpError(409,'character_name_conflict','名册里已有同名角色「'+name+'」，没有重复加入。');
+      names.add(norm(name));
+      const variable=clone(card.variable||{});
+      const temporary=clone(card.temporary||{});
+      for(const field of ['residentLocation','effects','sceneActivity','development'])delete variable[field];
+      delete temporary.effects;delete temporary.scheduleExceptions;
+      variable.memories=(Array.isArray(variable.memories)?variable.memories:[]).map(item=>({
+        id:randomUUID(),source:'manual',text:String(item?.text??item?.content??(typeof item==='string'?item:'')).trim()
+      })).filter(item=>item.text);
+      variable.possibilities=normalizePossibilities(variable.possibilities||[]);
+      const addedInstanceId=randomUUID();
+      const added={id:addedInstanceId,fixed:{...clone(card.fixed),name},variable,
+        temporary:{...temporary,location:clone(world.location),present:true},
+        present:true,location:clone(world.location),sceneParticipation:{mode:'local'},
+        extra:{chuanshu:{workspace_origin:origin,instance_id:addedInstanceId,instance_active:true,profile_prepared:true}}};
+      const locks=effectiveCharacterFieldLocks(card,branchId);
+      updateCharacterFieldLocks(added,Object.keys(locks).filter(k=>locks[k]?.locked&&!k.endsWith('.location')),null,revisionId);
+      world.characters.push(added);
+      guards.push(guard);
+    }
+    world.character_policy='rumu-runtime-v2';
+    world.known_character_ids=[...new Set([...(world.known_character_ids||[]),...world.characters.slice(-refs.length).map(c=>c.id)])];
+    return guards;
+  }
+
+  async addWorkspaceRole(ownerId,storyId,body) {
+    const story=await this.get(ownerId,storyId);
+    if(story.revision!==body.base_revision || story.workspace_id!==body.workspace_id)
+      throw new HttpError(409,'story_revision_conflict','当前工作区或存档已变化，请重新打开仓库。');
+    const next=clone(story.state), revisionId=randomUUID();
+    const statements=await this.#appendWorkspaceRoles(ownerId,story.workspace_id,story.document_id,next.world,[body.role],story.current_branch_id,revisionId);
+    next.generation_epoch+=1;
+    const saved=await this.commitPreparedRevision(ownerId,story,next,{statements,revisionId});
+    this.storyMemory?.scheduleAutoCompress?.(ownerId,story.id)?.catch?.(()=>{});
+    return saved;
+  }
+
   async transferCharacters(ownerId,sessionId,payload){
     const {source_id:sourceId,source_revision_id:sourceRevision,characters}=payload;
     if(!sourceId||sourceId===sessionId||!Array.isArray(characters)||!characters.length||characters.length>100)
@@ -3122,18 +3171,22 @@ export class StoryService {
       if(!name||name.length>120||names.has(nameKey(name)))throw new HttpError(409,'transfer_name','角色姓名为空、过长或同名，请修改引渡后的名字。');
       names.add(nameKey(name));
       const origin=c.extra?.chuanshu||{};
-      const variable=clone(view.variable);
+      // The reading projection may omit stable profile fields anchored later in the book.
+      // Only timeline-dependent information must follow the source reading cursor.
+      const variable={...clone(view.variable),...clone(c.variable||{})};
       for(const key of ['residentLocation','effects','sceneActivity'])delete variable[key];
       // Memories become independent recollections, with no false citations in this book.
       variable.memories=(view.variable.memories||[]).map(m=>({id:randomUUID(),source:'manual',text:String(m.text??m)}));
       variable.development=(view.variable.development||[]).map(m=>({id:randomUUID(),text:String(m.text??m),known_from:patchKnownFrom(next),branch_id:target.current_branch_id}));
       variable.possibilities=normalizePossibilities((c.variable?.possibilities||[]).map(({condition,prompt,enabled})=>({condition,prompt,enabled})));
-      const temporary=clone(view.temporary);
+      const temporary={...clone(view.temporary),...clone(c.temporary||{})};
       delete temporary.effects;delete temporary.scheduleExceptions;
       temporary.location=clone(world.location);temporary.present=true;
-      const card={id:randomUUID(),fixed:{...view.fixed,name},temporary,variable,location:clone(world.location),present:true,
+      const card={id:randomUUID(),fixed:{...view.fixed,...clone(c.fixed||{}),name},temporary,variable,location:clone(world.location),present:true,
         sceneParticipation:{mode:'local'},extra:{chuanshu:{instance_active:true,profile_prepared:Boolean(origin.profile_prepared),
-          followed:Boolean(origin.followed),story_role:view.story_role,
+          followed:Boolean(origin.followed),story_role:view.story_role,...(origin.context_patterns?{context_patterns:clone(origin.context_patterns)}:{}),
+          instance_id:origin.instance_id||randomUUID(),
+          ...(origin.workspace_origin?{workspace_origin:clone(origin.workspace_origin)}:{}),
           transfer:{story_id:source.id,revision_id:sourceRevision,character_id:row.label.id}}}};
       const locks=effectiveCharacterFieldLocks(c,source.current_branch_id);
       updateCharacterFieldLocks(card,Object.keys(locks).filter(k=>locks[k]?.locked && !k.endsWith('.location')),null,revisionId);
@@ -3142,12 +3195,25 @@ export class StoryService {
     world.character_policy='rumu-runtime-v2';
     world.known_character_ids=[...new Set([...(world.known_character_ids||[]),...imported.map(c=>c.id)])];
     next.generation_epoch+=1;next.revision=target.revision+1;
-    const revisionInsertGuard={sql:'EXISTS(SELECT 1 FROM sessions WHERE id=? AND owner_id=? AND current_revision_id=? AND deleted_at IS NULL)',
-      params:[source.id,ownerId,sourceRevision]};
+    // Move both heads in one DB batch. Historical messages keep their original speaker IDs.
+    const departing=new Set(characters.map(item=>item.id));
+    const originState=clone(source.state), old=originState.world;
+    old.characters=old.characters.filter(c=>!departing.has(String(c.id)));
+    old.known_character_ids=(old.known_character_ids||[]).filter(id=>!departing.has(String(id)));
+    if(old.player && departing.has(String(old.player.character_id)))old.player.character_id=null;
+    for(const place of old.locationRegistry||[])if(Array.isArray(place.residentCharacterIds))
+      place.residentCharacterIds=place.residentCharacterIds.filter(id=>!departing.has(String(id)));
+    for(const id of departing){
+      if(old.memoryCompression?.scopes)delete old.memoryCompression.scopes['character:'+id];
+      const pending=characterRemovalReferences(old,id).filter(ref=>ref.kind!=='message_speaker');
+      if(pending.length)throw new HttpError(409,'transfer_referenced','来源存档还有关联的日程或事件，请先解除关联再引渡。');
+    }
+    originState.generation_epoch+=1;
+    const statements=this.#preparedStatements(ownerId,source,originState,'manual_edit',randomUUID());
     try{
-      const story=await this.#saveRevision(ownerId,target,next,'manual_edit',target.current_branch_id,{revisionId,revisionInsertGuard});
+      const story=await this.commitPreparedRevision(ownerId,target,next,{revisionId,statements});
       return {story,imported};
-    }catch(error){if(error.code==='checkpoint_restore_conflict'||error.code==='EXPECT_CHANGES')throw conflict();throw error;}
+    }catch(error){if(error.code==='story_revision_conflict')throw conflict();throw error;}
   }
 
   async shiftSource(ownerId,sessionId,payload) {
@@ -3199,10 +3265,7 @@ export class StoryService {
     return this.#saveRevision(ownerId,story,nextState,'next_chapter',story.current_branch_id);
   }
 
-  async commitPreparedRevision(ownerId, story, state, { kind = 'manual_edit', statements = [], finalStatements = [], revisionId = randomUUID() } = {}) {
-    if (!story?.id || !story.current_revision_id || !story.current_branch_id || !Array.isArray(statements) || !Array.isArray(finalStatements)) {
-      throw new HttpError(400, 'prepared_revision_invalid', '待提交的故事修订无效。');
-    }
+  #preparedStatements(ownerId, story, state, kind, revisionId) {
     const nextState = clone(state);
     if (!nextState || typeof nextState !== 'object' || Array.isArray(nextState)) {
       throw new HttpError(400, 'prepared_revision_invalid', '待提交的故事状态无效。');
@@ -3212,9 +3275,7 @@ export class StoryService {
     const stamp = now();
     const stateJson = canonicalJson(stripDerivedMemoryScopes(nextState));
     const stateHash = sha256(stateJson);
-    try {
-      await this.db.batch([
-        ...statements,
+    return [
         {
           sql: `INSERT INTO session_revisions(id,session_id,branch_id,revision,parent_revision_id,kind,state_json,canonical_hash,created_at)
             SELECT ?,?,?,?,?,?,?,?,?
@@ -3226,8 +3287,16 @@ export class StoryService {
           expectChanges: 1
         },
         { sql: 'UPDATE sessions SET current_revision_id=?,generation_epoch=?,updated_at=? WHERE id=? AND owner_id=? AND current_revision_id=? AND current_branch_id=? AND generation_epoch=? AND deleted_at IS NULL', params: [revisionId, Number(nextState.generation_epoch || 0), stamp, story.id, ownerId, story.current_revision_id, story.current_branch_id, Number(story.state?.generation_epoch || 0)], expectChanges: 1 },
-        ...finalStatements
-      ]);
+    ];
+  }
+
+  async commitPreparedRevision(ownerId, story, state, { kind = 'manual_edit', statements = [], finalStatements = [], revisionId = randomUUID() } = {}) {
+    if (!story?.id || !story.current_revision_id || !story.current_branch_id || !Array.isArray(statements) || !Array.isArray(finalStatements)) {
+      throw new HttpError(400, 'prepared_revision_invalid', '待提交的故事修订无效。');
+    }
+    const changes=this.#preparedStatements(ownerId,story,state,kind,revisionId);
+    try {
+      await this.db.batch([...statements,...changes,...finalStatements]);
     } catch (error) {
       if (error.code === 'EXPECT_CHANGES') throw new HttpError(409, 'story_revision_conflict', '故事修订、分支或运行代次已变化；没有提交候选。');
       throw error;

@@ -4,7 +4,7 @@
 
 ![穿书应用预览，左侧是书架，中间是与信使的对话，右侧是角色名册](docs/assets/preview.svg)
 
-[![下载 Web 版](https://img.shields.io/badge/下载_Web_版-v0.1.0-176753?style=for-the-badge)](https://github.com/Nokia-fan/chuanshu/releases/latest/download/Chuanshu-Web-v0.1.0.zip)
+[![下载 Web 版](https://img.shields.io/badge/下载_Web_版-v0.1.1-176753?style=for-the-badge)](https://github.com/Nokia-fan/chuanshu/releases/latest/download/Chuanshu-Web-v0.1.1.zip)
 [![Node.js](https://img.shields.io/badge/Node.js-24.19%2B%20%2824.x%29-34534d?style=for-the-badge)](https://nodejs.org/en/download)
 [![MIT](https://img.shields.io/badge/License-MIT-a45f38?style=for-the-badge)](LICENSE)
 
@@ -14,7 +14,7 @@
 
 ## 立即下载
 
-**[下载穿书 Web 版 ZIP](https://github.com/Nokia-fan/chuanshu/releases/latest/download/Chuanshu-Web-v0.1.0.zip)**　·　[版本记录与校验值](https://github.com/Nokia-fan/chuanshu/releases)
+**[下载穿书 Web 版 ZIP](https://github.com/Nokia-fan/chuanshu/releases/latest/download/Chuanshu-Web-v0.1.1.zip)**　·　[版本记录与校验值](https://github.com/Nokia-fan/chuanshu/releases)
 
 Windows、macOS 和 Linux 使用同一个压缩包。先安装 [Node.js 24](https://nodejs.org/en/download)，最低版本为 24.19.0，建议使用最新的 24.x 补丁版本。无需安装 npm 依赖。压缩包不含 Node.js、模型密钥或小说。
 
@@ -45,7 +45,8 @@ Windows、macOS 和 Linux 使用同一个压缩包。先安装 [Node.js 24](http
 | 找到准确的段落 | 在「本轮原文」里前后移一段，或输入正负数按段、码点跨章调整。预读能衔接下一章。 |
 | 提前揭开秘密 | 角色的身份、记忆和条件反应分别管理。即使没读到揭晓的那一章，也能通过行动触发已有记忆。 |
 | 留下临时人物 | 直接互动的人物可以临场出现、逐步补充资料。固定后长期保留，也可以收藏常去的地点。 |
-| 让两本书里的人相遇 | 在目标存档的「角色名册 → 引渡角色」中，多选其他存档的角色和已关注或固定的临时人物。来源存档保持独立。 |
+| 共用同一个世界观 | 同一工作区的书共用角色仓库。模板可以反复加入不同故事，每个实例独立成长。 |
+| 让两本书里的人相遇 | 在目标存档的「角色名册 → 引渡角色」中，多选其他存档的角色和已关注或固定的临时人物。引渡会把所选实例从原档移出，随身带走资料、关系和已知记忆。 |
 
 ## 数据与隐私
 

@@ -1897,11 +1897,13 @@ export class GenerationService {
     }
     const profilePolicy = normalizeEnqueuedProfilePolicy(payload.profile_policy);
     const complete = isCompleteProfilePolicy(profilePolicy);
+    let workspaceId=payload.workspace_id || null;
     let instanceContext=null,storyApplicationContext=null;
     if(payload.story_id){
       if(!this.stories)throw new HttpError(503,'story_store_unavailable','故事服务不可用。');
       const story=await this.stories.get(ownerId,String(payload.story_id));
       if(story.document_id!==document.id)throw new HttpError(422,'artifact_document_mismatch','角色和故事不属于同一作品。');
+      workspaceId=story.workspace_id;
       const world = story.state.world || {};
       instanceContext = profilePolicy === 'refresh_existing'
         ? { prompt: world.prompt || '', location: world.location, scene: world.scene, time: world.time, memories: world.memories || [], player: world.player }
@@ -1916,6 +1918,10 @@ export class GenerationService {
         }),
         artifact_aliases:aliases.map((artifact)=>({id:String(artifact.id),logical_key:String(artifact.logical_key||''),revision:Number(artifact.revision||0),metadata_revision:Number(artifact.metadata_revision||0),status:String(artifact.status||'ready'),name:String(artifact.data?.fixed?.name||artifact.data?.name||''),character_id:String(artifact.data?.id||artifact.data?.character?.id||'')}))
       };
+    }
+    if(workspaceId){
+      await this.library.getWorkspace(ownerId,workspaceId);
+      if(!await this.db.get('SELECT 1 AS ok FROM workspace_documents WHERE workspace_id=? AND document_id=?',[workspaceId,document.id]))throw new HttpError(409,'document_not_attached','作品不在当前工作区。');
     }
     const enableThinking = payload.enable_thinking === true;
     const thinkingEffort = typeof payload.thinking_effort === 'string' && payload.thinking_effort ? payload.thinking_effort : null;
@@ -1938,6 +1944,7 @@ export class GenerationService {
     const request = {
       prompt_snapshot: promptSnapshot,
       request_id: requestId,
+      ...(workspaceId?{workspace_id:workspaceId}:{}),
       document_id: document.id,
       source_revision: document.source_revision,
       ...(payload.story_id?{session_id:String(payload.story_id)}:{}),
@@ -2132,6 +2139,7 @@ export class GenerationService {
         repair_usage: response.repair_usage || null
       };
       if(complete)data.character.extra={...data.character.extra,chuanshu:{...data.character.extra?.chuanshu,instance_active:true,profile_prepared:true,context_patterns:[String(data.character.fixed.name).replace(/[.*+?^${}()|[\]\\]/g,'\\$&')]}};
+      if(request.workspace_id)data.workspace_id=request.workspace_id;
       candidateWrites.push({sql:'INSERT INTO generation_candidates(id,owner_id,document_id,source_revision,request_hash,status,data_json,created_at) VALUES(?,?,?,?,?,?,?,?)',params:[id,ownerId,request.document_id,request.source_revision,requestHash,'ready',canonicalJson(data),createdAt]});
       candidateIds.push(id);
       persistedCandidates.set(key,id);
@@ -2382,11 +2390,11 @@ export class GenerationService {
     return {candidate_id:candidateId,artifact_id:result.artifact.id,status:'applied',story_revision:result.story.revision,story_revision_id:result.story.revision_id};
   }
 
-  async listCandidates(ownerId, documentId, limit = 40) {
+  async listCandidates(ownerId, documentId, limit = 40, workspaceId = '') {
     await this.library.getDocument(ownerId, documentId);
     const count = Math.max(1, Math.min(100, Number(limit) || 40));
-    const rows = await this.db.all("SELECT * FROM generation_candidates WHERE owner_id=? AND document_id=? AND status IN ('ready','partial','applied') ORDER BY created_at DESC,id LIMIT ?", [ownerId, documentId, count]);
-    const jobs = await this.db.all("SELECT id,status,error_json,result_json,created_at,updated_at FROM jobs WHERE owner_id=? AND kind='generation' AND json_extract(request_json,'$.document_id')=? ORDER BY created_at DESC LIMIT 8", [ownerId, documentId]);
+    const rows = await this.db.all("SELECT * FROM generation_candidates WHERE owner_id=? AND document_id=? AND status IN ('ready','partial','applied') AND (?='' OR COALESCE(json_extract(data_json,'$.workspace_id'),?)=?) ORDER BY created_at DESC,id LIMIT ?", [ownerId,documentId,workspaceId,workspaceId,workspaceId,count]);
+    const jobs = await this.db.all("SELECT id,status,error_json,result_json,created_at,updated_at FROM jobs WHERE owner_id=? AND kind='generation' AND json_extract(request_json,'$.document_id')=? AND (?='' OR COALESCE(json_extract(request_json,'$.workspace_id'),?)=?) ORDER BY created_at DESC LIMIT 8", [ownerId, documentId,workspaceId,workspaceId,workspaceId]);
     return {
       candidates: rows.map(({data_json,...row}) => ({...row,data:JSON.parse(data_json),data_hash:digest(data_json)})),
       jobs: jobs.map(({error_json,result_json,...row}) => ({...row,error:error_json ? JSON.parse(error_json) : null,result:result_json ? JSON.parse(result_json) : null}))
@@ -2406,7 +2414,7 @@ export class GenerationService {
     if(prior)return prior;
     if(!validateCard(prepared.card).valid||!inspectProfileCompleteness(prepared.card,{mode:'new_complete'}).valid)throw new HttpError(422,'generation_card_incomplete','角色候选资料不完整。');
     const id=`adc_${digest(`${ownerId}:${actionId}`).slice(0,40)}`;
-    const data={status:'ready',profile_policy:'complete',logical_key:`assistant-draft:${id}`,character:prepared.card,citations:prepared.citations,field_evidence:prepared.field_evidence,inferred_fields:prepared.inferred_fields,initial_fields:prepared.initialFields,omitted_fields:[],conflicts:[],origin:{type:'assistant_draft',action_id:actionId,action_hash:actionHash},assistant_application_intent:{intent:'add',story_id:story.id},source:{document_id:story.document_id,document_revision:story.state.source_binding.document_revision},story_application_context:{story_id:story.id,revision:story.revision,revision_id:story.current_revision_id,branch_id:story.current_branch_id,generation_epoch:story.state.generation_epoch}};
+    const data={workspace_id:story.workspace_id,status:'ready',profile_policy:'complete',logical_key:`assistant-draft:${id}`,character:prepared.card,citations:prepared.citations,field_evidence:prepared.field_evidence,inferred_fields:prepared.inferred_fields,initial_fields:prepared.initialFields,omitted_fields:[],conflicts:[],origin:{type:'assistant_draft',action_id:actionId,action_hash:actionHash},assistant_application_intent:{intent:'add',story_id:story.id},source:{document_id:story.document_id,document_revision:story.state.source_binding.document_revision},story_application_context:{story_id:story.id,revision:story.revision,revision_id:story.current_revision_id,branch_id:story.current_branch_id,generation_epoch:story.state.generation_epoch}};
     await this.db.run(`INSERT OR IGNORE INTO generation_candidates(id,owner_id,document_id,source_revision,request_hash,status,data_json,created_at)
       SELECT ?,?,?,?,?,'ready',?,? WHERE EXISTS(SELECT 1 FROM sessions WHERE id=? AND owner_id=? AND current_revision_id=? AND current_branch_id=? AND generation_epoch=? AND deleted_at IS NULL)
       AND EXISTS(SELECT 1 FROM documents WHERE id=? AND owner_id=? AND source_revision=? AND status='ready')`,[id,ownerId,story.document_id,story.state.source_binding.document_revision,actionHash,canonicalJson(data),now(),story.id,ownerId,story.current_revision_id,story.current_branch_id,story.state.generation_epoch,story.document_id,ownerId,story.state.source_binding.document_revision]);
@@ -2788,8 +2796,12 @@ export class GenerationService {
     return { success: true, id };
   }
 
-  async clearCandidates(ownerId, documentId) {
-    if (documentId) {
+  async clearCandidates(ownerId, documentId, workspaceId='') {
+    if(workspaceId){
+      await this.library.getWorkspace(ownerId,workspaceId);
+      if(!documentId)throw new HttpError(400,'document_required','请选择需要清空的作品。');
+      await this.db.run("DELETE FROM generation_candidates WHERE owner_id=? AND document_id=? AND COALESCE(json_extract(data_json,'$.workspace_id'),?)=? AND EXISTS (SELECT 1 FROM workspace_documents WHERE workspace_id=? AND document_id=?)",[ownerId,documentId,workspaceId,workspaceId,workspaceId,documentId]);
+    }else if (documentId) {
       await this.db.run('DELETE FROM generation_candidates WHERE owner_id=? AND document_id=?', [ownerId, documentId]);
     } else {
       await this.db.run('DELETE FROM generation_candidates WHERE owner_id=?', [ownerId]);

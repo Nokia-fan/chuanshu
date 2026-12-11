@@ -212,6 +212,7 @@ async function handle(request,response,services) {
     }
     if(api[0]==='preparation-jobs'||(api.length===3&&api[0]==='stories'&&api[2]==='roleplay-preparation'))throw new HttpError(410,'chapter_preparation_retired','章节资料生成已停用，请直接阅读原文。');
     if(api[0]==='workspaces'){
+      if(api.length===3&&api[2]==='characters'&&method==='GET'){status=200;sendJson(response,status,await cards.listWorkspaceCharacters(ownerId,api[1],{kind:url.searchParams.get('kind')||'candidate',offset:url.searchParams.get('offset'),limit:url.searchParams.get('limit')}));return;}
       if(api.length===1&&method==='GET'){status=200;sendJson(response,status,await library.listWorkspaces(ownerId));return;}
       if(api.length===1&&method==='POST'){status=201;sendJson(response,status,await library.createWorkspace(ownerId,await json()));return;}
       if(api.length===2&&method==='GET'){status=200;sendJson(response,status,await library.getWorkspace(ownerId,api[1]));return;}
@@ -287,9 +288,9 @@ async function handle(request,response,services) {
     }
     if(api[0]==='artifacts'&&api.length===2&&method==='GET'){status=200;sendJson(response,status,await cards.getArtifact(ownerId,api[1]));return;}
     if(api[0]==='character-templates'){
-      if(api.length===1&&method==='GET'){status=200;sendJson(response,status,await cards.listTemplates(ownerId));return;}
+      if(api.length===1&&method==='GET'){status=200;sendJson(response,status,await cards.listTemplates(ownerId,url.searchParams.get('workspace_id')||''));return;}
       if(api.length===1&&method==='POST'){status=201;sendJson(response,status,await cards.saveTemplate(ownerId,await json()));return;}
-      if(api.length===2&&api[1]==='trash'&&method==='GET'){status=200;sendJson(response,status,await cards.listTemplateTrash(ownerId));return;}
+      if(api.length===2&&api[1]==='trash'&&method==='GET'){status=200;sendJson(response,status,await cards.listTemplateTrash(ownerId,url.searchParams.get('workspace_id')||''));return;}
       if(api.length===3&&api[2]==='restore'&&method==='POST'){status=200;sendJson(response,status,await cards.restoreTemplate(ownerId,api[1],await json()));return;}
       if(api.length===2&&method==='GET'){status=200;sendJson(response,status,await cards.getTemplate(ownerId,api[1]));return;}
       if(api.length===2&&method==='PATCH'){const body=await json();status=200;sendJson(response,status,await cards.saveTemplate(ownerId,body,api[1]));return;}
@@ -303,6 +304,7 @@ async function handle(request,response,services) {
           if(!storyId||!requestId||requestId.length>200||!Number.isSafeInteger(Number(body.base_revision))||Number(body.base_revision)<0)throw new HttpError(400,'decision_template_target_required','规则卡模板实例化需要 story_id、有效 base_revision 与 request_id。');
           const id=`decision_${createHash('sha256').update(`${storyId}\0${template.id}\0${requestId}`).digest('hex').slice(0,40)}`;
           const actionId=`decision-template:${createHash('sha256').update(`${storyId}\0${template.id}\0${requestId}`).digest('hex')}`;
+          if(template.workspace_id && (await stories.get(ownerId,storyId)).workspace_id!==template.workspace_id)throw new HttpError(409,'template_workspace_mismatch','规则模板不属于当前工作区。');
           const created=await archiveCommands.createDecisionCard(ownerId,storyId,{base_revision:body.base_revision,action_id:actionId,card:{...template.data,id,enabled:true,extra:{chuanshu:{web_origin_template:{id:template.id,revision:template.current_revision}}}}});
           status=created.idempotent?200:201;sendJson(response,status,created);return;
         }
@@ -327,9 +329,9 @@ async function handle(request,response,services) {
     if(api[0]==='source-scopes'&&api[1]==='preview'&&method==='POST'){
       status=200;sendJson(response,status,await library.previewSourceScope(ownerId,await json()));return;
     }
-    if(api[0]==='generation-candidates'&&api.length===1&&method==='GET'){status=200;sendJson(response,status,await generations.listCandidates(ownerId,url.searchParams.get('document_id'),url.searchParams.get('limit')));return;}
+    if(api[0]==='generation-candidates'&&api.length===1&&method==='GET'){status=200;sendJson(response,status,await generations.listCandidates(ownerId,url.searchParams.get('document_id'),url.searchParams.get('limit'),url.searchParams.get('workspace_id')||''));return;}
     if(api[0]==='generation-candidates'&&api.length===2&&method==='DELETE'){status=200;sendJson(response,status,await generations.deleteCandidate(ownerId,api[1]));return;}
-    if(api[0]==='generation-candidates'&&api.length===1&&method==='DELETE'){status=200;sendJson(response,status,await generations.clearCandidates(ownerId,url.searchParams.get('document_id')));return;}
+    if(api[0]==='generation-candidates'&&api.length===1&&method==='DELETE'){status=200;sendJson(response,status,await generations.clearCandidates(ownerId,url.searchParams.get('document_id'),url.searchParams.get('workspace_id')||''));return;}
     if(api[0]==='stories'&&api[2]==='sync-generated-characters'&&method==='POST'){
       const body=await json();let story=await stories.get(ownerId,api[1]);if(Number(body.base_revision)!==story.revision)throw new HttpError(409,'story_revision_conflict','故事已更新。');
       const listed=await generations.listCandidates(ownerId,story.document_id,100);const ids=Array.isArray(body.candidate_ids)?new Set(body.candidate_ids.map(String)):null;const candidates=listed.candidates.filter((item)=>(!ids||ids.has(String(item.id)))&&['ready','applied'].includes(item.status));const applications=[];
@@ -355,6 +357,7 @@ async function handle(request,response,services) {
       status=200;sendJson(response,status,body.story_id?await generations.applyCandidateToStory(ownerId,api[1],body):await generations.applyCandidate(ownerId,api[1],body));return;
     }
     if(api[0]==='stories'){
+      if(api.length===3&&api[2]==='workspace-characters'&&method==='POST'){const saved=await stories.addWorkspaceRole(ownerId,api[1],await json());status=200;sendJson(response,status,saved);return;}
       if(api.length===1&&method==='GET'){status=200;sendJson(response,status,await stories.list(ownerId,url.searchParams.get('workspace_id')||'',url.searchParams.get('summary')==='1'));return;}
       if(api.length===1&&method==='POST'){status=201;sendJson(response,status,await stories.create(ownerId,await json()));return;}
       if(api.length===2&&api[1]==='trash'&&method==='GET'){status=200;sendJson(response,status,await stories.listTrash(ownerId,url.searchParams.get('workspace_id')||''));return;}

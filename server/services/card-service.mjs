@@ -17,6 +17,13 @@ function objectJson(value, label) {
   return encoded;
 }
 
+function unpackTemplate(row, revision) {
+  const stored=JSON.parse(revision.data_json);
+  if(stored?.format==='chuanshu.workspace-template.v1' && stored.workspace_id && stored.payload)
+    return {...row,workspace_id:stored.workspace_id,data:stored.payload,content_hash:revision.content_hash};
+  return {...row,data:stored,content_hash:revision.content_hash};
+}
+
 export class CardService {
   constructor({ db, library }) { Object.assign(this, { db, library }); }
 
@@ -165,21 +172,93 @@ export class CardService {
     return this.db.get('SELECT * FROM artifact_aliases WHERE owner_id=? AND document_id=? AND logical_key=?',[ownerId,documentId,logicalKey]);
   }
 
-  async listTemplates(ownerId) {
-    const rows = await this.db.all('SELECT * FROM character_templates WHERE owner_id=? AND deleted_at IS NULL ORDER BY updated_at DESC', [ownerId]);
-    return Promise.all(rows.map(async (row) => ({ ...row, data: JSON.parse((await this.db.get('SELECT data_json FROM template_revisions WHERE template_id=? AND revision=?', [row.id,row.current_revision])).data_json) })));
+  async listWorkspaceCharacters(ownerId, workspaceId, {kind='candidate',offset=0,limit=80}={}) {
+    await this.library.getWorkspace(ownerId, workspaceId);
+    if (!['candidate','artifact'].includes(kind)) throw new HttpError(400,'depot_kind','请选择角色仓库类型。');
+    const size=Math.min(100,Math.max(1,Math.trunc(Number(limit)||80)));
+    const start=Math.max(0,Math.trunc(Number(offset)||0));
+    const candidate=kind==='candidate';
+    const rows=await this.db.all(candidate ?
+      `SELECT c.id,c.status,c.document_id,c.source_revision,c.created_at,c.data_json,d.title AS document_title
+       FROM generation_candidates c JOIN documents d ON d.id=c.document_id AND d.owner_id=c.owner_id
+       JOIN workspace_documents wd ON wd.document_id=c.document_id
+       WHERE c.owner_id=? AND wd.workspace_id=? AND c.status IN ('ready','partial','applied')
+       AND COALESCE(json_extract(c.data_json,'$.workspace_id'),wd.workspace_id)=wd.workspace_id
+       ORDER BY c.created_at DESC,c.id LIMIT ? OFFSET ?` :
+      `SELECT a.id,a.status,a.document_id,a.revision,a.logical_key,a.data_json,d.title AS document_title
+       FROM artifact_aliases x JOIN artifacts a ON a.id=x.artifact_id AND a.owner_id=x.owner_id AND a.document_id=x.document_id
+       JOIN documents d ON d.id=a.document_id AND d.owner_id=a.owner_id
+       JOIN workspace_documents wd ON wd.document_id=a.document_id
+       WHERE a.owner_id=? AND wd.workspace_id=? AND x.deleted_at IS NULL AND x.logical_key NOT LIKE 'chapter:%'
+       ORDER BY x.updated_at DESC,a.id LIMIT ? OFFSET ?`,
+      [ownerId,workspaceId,size+1,start]);
+    return {items:rows.slice(0,size).map(({data_json,...row})=>{
+      const data=JSON.parse(data_json);
+      return {...row,kind,data_hash:digest(data_json),data:candidate?data:{character:data}};
+    }),more:rows.length>size};
   }
 
-  async listTemplateTrash(ownerId) {
-    const rows=await this.db.all('SELECT * FROM character_templates WHERE owner_id=? AND deleted_at IS NOT NULL ORDER BY deleted_at DESC',[ownerId]);
-    return Promise.all(rows.map(async(row)=>({...row,data:JSON.parse((await this.db.get('SELECT data_json FROM template_revisions WHERE template_id=? AND revision=?',[row.id,row.current_revision])).data_json)})));
+  // Read a specific version. The guard runs in the same transaction as story creation or the roster edit.
+  async prepareWorkspaceRole(ownerId, workspaceId, targetId, ref) {
+    if (!ref?.id || !['candidate','artifact','template'].includes(ref.kind)) throw new HttpError(400,'workspace_role_invalid','请选择工作区中的角色。');
+    const conflict=()=>new HttpError(409,'workspace_role_changed','角色或工作区已变化，请重新打开仓库。');
+    const params=[workspaceId,targetId,ownerId];
+    let condition, card, documentId=null, version;
+    if (ref.kind==='template') {
+      const template=await this.getTemplate(ownerId,ref.id);
+      if (template.kind!=='character'||(template.workspace_id && template.workspace_id!==workspaceId)||template.current_revision!==ref.revision) throw conflict();
+      card=template.data.character||template.data;
+      version=template.current_revision;
+      condition='EXISTS(SELECT 1 FROM character_templates WHERE owner_id=? AND id=? AND current_revision=? AND deleted_at IS NULL)';
+      params.push(ownerId,ref.id,version);
+    } else {
+      const candidate=ref.kind==='candidate';
+      const row=await this.db.get(candidate ?
+        "SELECT * FROM generation_candidates WHERE owner_id=? AND id=? AND status IN ('ready','applied')" :
+        "SELECT * FROM artifacts WHERE owner_id=? AND id=? AND status='ready' AND logical_key NOT LIKE 'chapter:%'",[ownerId,ref.id]);
+      if(!row || digest(row.data_json)!==ref.data_hash)throw conflict();
+      const data=JSON.parse(row.data_json);
+      if(candidate && data.workspace_id && data.workspace_id!==workspaceId)throw conflict();
+      documentId=row.document_id;
+      card=candidate?data.character:data;
+      version=ref.data_hash;
+      const attached=await this.db.get('SELECT d.source_revision FROM workspace_documents w JOIN documents d ON d.id=w.document_id WHERE w.workspace_id=? AND d.id=? AND d.owner_id=?',[workspaceId,documentId,ownerId]);
+      if(!attached || (candidate && attached.source_revision!==row.source_revision))throw conflict();
+      condition='EXISTS(SELECT 1 FROM workspace_documents WHERE workspace_id=? AND document_id=?) AND ';
+      params.push(workspaceId,documentId);
+      if(candidate){
+        condition+='EXISTS(SELECT 1 FROM generation_candidates c JOIN documents d ON d.id=c.document_id AND d.owner_id=c.owner_id WHERE c.owner_id=? AND c.id=? AND c.document_id=? AND c.status=? AND c.data_json=? AND c.source_revision=d.source_revision)';
+        params.push(ownerId,ref.id,documentId,row.status,row.data_json);
+      } else {
+        condition+='EXISTS(SELECT 1 FROM artifact_aliases WHERE owner_id=? AND document_id=? AND artifact_id=? AND deleted_at IS NULL)';
+        params.push(ownerId,documentId,ref.id);
+      }
+    }
+    const converted=card?.fixed?{...card,id:card.id||randomUUID()}:toGroupedCard(card || {},{idFactory:randomUUID}).payload;
+    if(!converted?.fixed?.name || !validateCard(converted).valid)throw new HttpError(422,'workspace_card_invalid','该角色资料尚不完整，请先补全。');
+    const guard={sql:'UPDATE workspace_documents SET created_at=created_at WHERE workspace_id=? AND document_id=? AND EXISTS(SELECT 1 FROM workspaces WHERE id=workspace_documents.workspace_id AND owner_id=?) AND '+condition,params,expectChanges:1};
+    const origin={kind:ref.kind,id:ref.id,version,document_id:documentId,workspace_id:workspaceId};
+    return {card:converted,guard,origin};
+  }
+
+  async listTemplates(ownerId, workspaceId='', trash=false) {
+    if(workspaceId)await this.library.getWorkspace(ownerId,workspaceId);
+    const rows=await this.db.all(`SELECT t.*,r.data_json,r.content_hash FROM character_templates t
+      JOIN template_revisions r ON r.template_id=t.id AND r.revision=t.current_revision
+      WHERE t.owner_id=? AND t.deleted_at IS ${trash?'NOT NULL':'NULL'} ORDER BY t.updated_at DESC`,[ownerId]);
+    return rows.map(({data_json,content_hash,...row})=>unpackTemplate(row,{data_json,content_hash}))
+      .filter(item=>!workspaceId||!item.workspace_id||item.workspace_id===workspaceId);
+  }
+
+  async listTemplateTrash(ownerId,workspaceId='') {
+    return this.listTemplates(ownerId,workspaceId,true);
   }
 
   async getTemplate(ownerId, id) {
     const row = await this.db.get('SELECT * FROM character_templates WHERE owner_id=? AND id=? AND deleted_at IS NULL', [ownerId,id]);
     if (!row) throw new HttpError(404, 'template_not_found', '角色模板不存在。');
     const revision = await this.db.get('SELECT * FROM template_revisions WHERE template_id=? AND revision=?', [id,row.current_revision]);
-    return { ...row, data: JSON.parse(revision.data_json), content_hash: revision.content_hash };
+    return unpackTemplate(row,revision);
   }
 
   async saveTemplate(ownerId, payload, id = randomUUID()) {
@@ -200,6 +279,15 @@ export class CardService {
         throw new HttpError(422, 'decision_template_invalid', error.message || '规则卡模板无效。');
       }
     } else dataJson = objectJson(payload.data, '模板资料');
+    // Keep old unscoped templates readable without changing the portable backup schema.
+    const prior=existing ? await this.getTemplate(ownerId,id) : null;
+    const workspaceId=prior ? prior.workspace_id : payload.workspace_id;
+    if(prior?.workspace_id && payload.workspace_id && prior.workspace_id!==payload.workspace_id)
+      throw new HttpError(409,'template_workspace_mismatch','模板来自其他工作区。');
+    if(workspaceId){
+      await this.library.getWorkspace(ownerId,workspaceId);
+      dataJson=objectJson({format:'chuanshu.workspace-template.v1',workspace_id:workspaceId,payload:JSON.parse(dataJson)},'工作区模板');
+    }
     const hash = digest(dataJson);
     const revision = existing ? existing.current_revision + 1 : 1;
     const stamp = now();
@@ -218,6 +306,10 @@ export class CardService {
   async instantiate(ownerId, templateId, documentId, payload = {}) {
     const template = await this.getTemplate(ownerId,templateId);
     if (template.kind !== 'character') throw new HttpError(422, 'template_instance_target_required', '规则卡模板必须实例化到指定故事，不能保存为作品角色资料。');
+    if(template.workspace_id){
+      const attached=await this.db.get('SELECT 1 AS ok FROM workspace_documents WHERE workspace_id=? AND document_id=?',[template.workspace_id,documentId]);
+      if(!attached || template.workspace_id!==payload.workspace_id)throw new HttpError(409,'template_workspace_mismatch','请在模板所属的工作区使用。');
+    }
     const character = structuredClone(template.data);
     const instanceId = randomUUID();
     if (character.kind === 'character' && character.character && typeof character.character === 'object') character.character.id = instanceId;

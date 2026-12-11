@@ -92,7 +92,7 @@ export function renderChapterSegments({container,data,story,request,onStory,onLo
       const offset=story?.state?.cursor?.active_window?.consumption_range?.start??story?.state?.cursor?.next_offset??0;
       const position=currentChapter?(ref.end<=offset?'已过':ref.start<=offset?'当前':'未来'):'其他章节';
       const card=make('article','','chapter-segment-card archive-action-preview');
-      card.append(make('strong',`${index+1}. ${segment.title} · ${position}`),make('p',segment.location?`地点：${segment.location}`:'地点：原文未明示','tiny'),make('p',segment.summary),make('p',`第 ${ref.chapter_index+1} 章 · 第 ${ref.line_start}–${ref.line_end} 行 · 字符 ${ref.start}–${ref.end}`,'muted tiny'));
+      card.append(make('strong',`${index+1}. ${segment.title} · ${position}`),make('p',segment.location?`地点：${segment.location}`:'地点：原文未明示','tiny'),make('p',`第 ${ref.chapter_index+1} 章 · 第 ${ref.line_start}–${ref.line_end} 行 · 字符 ${ref.start}–${ref.end}`,'muted tiny'));
       const locate=make('button','定位原文','quiet-button compact');locate.type='button';locate.onclick=()=>onLocate?.(segment);card.append(locate);
       if(navigation&&currentChapter){
         const forward=ref.start>offset;

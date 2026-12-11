@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '../../shared/schema/canonical.mjs';
-import { autoCompressConfigFingerprint } from './story-memory-auto-compress.mjs';
+import { autoCompressConfigFingerprint, normalizeAutoCompressConfig } from './story-memory-auto-compress.mjs';
 
 /** Pure, storage-free selection, validation, and projection for versioned memory summaries. */
 const clone = (value) => structuredClone(value);
@@ -85,7 +85,7 @@ function memoryGroups(world = {}, cursor = {}) {
 }
 
 export function isCompressible(entries, options = {}) {
-  const minEntries = options.min_entries ?? (options.auto ? 2 : 8);
+  const minEntries = options.min_entries ?? (options.auto ? 1 : 8);
   const minChars = options.trigger_chars ?? (options.auto ? 200 : 600);
   return entries.length >= minEntries && textCharacters(entries) >= minChars;
 }
@@ -102,13 +102,13 @@ function validScopeKey(key) {
 }
 
 export function normalizedSummary(summary, entries, options = {}) {
-  if (!Array.isArray(summary) || summary.length < 1 || summary.length > 8) return null;
+  if (!Array.isArray(summary) || summary.length < 1 || (!options.auto && summary.length > 8)) return null;
   const values = [];
   for (const item of summary) {
     if (typeof item !== 'string') return null;
     const value = item.trim();
     const characters = Array.from(value).length;
-    if (!characters || characters > 400) return null;
+    if (!characters || (!options.auto && characters > 400)) return null;
     values.push(value);
   }
   const summaryCharacters = values.reduce((total, item) => total + Array.from(item).length, 0);
@@ -130,12 +130,12 @@ function projectedScope(world, key, entries) {
   if (typeof saved.source_hash !== 'string' || saved.source_hash !== fingerprint) return null;
   const autoCfg = world?.memoryConfig?.auto_compress;
   const isWorld = key === 'world';
-  const cfg = isWorld ? autoCfg?.world : (autoCfg?.personal ?? autoCfg?.character);
+  const cfg = normalizeAutoCompressConfig(autoCfg)[isWorld ? 'world' : 'personal'];
   if (saved.derived && (!cfg || cfg.enabled !== true || saved.config_fingerprint !== autoCompressConfigFingerprint(autoCfg, isWorld ? 'world' : 'personal'))) return null;
   const options = {
     auto: Boolean(saved.derived),
-    ...(cfg?.trigger_chars ? { trigger_chars: cfg.trigger_chars } : {}),
-    ...(cfg?.target_chars ? { target_chars: cfg.target_chars } : {})
+    ...(saved.derived ? { trigger_chars: cfg.trigger_chars } : {}),
+    ...(saved.derived ? { target_chars: cfg.target_chars } : {})
   };
   const summary = normalizedSummary(saved.summary, prefix, options);
   if (!summary) return null;
@@ -208,7 +208,8 @@ export function parseMemoryCompression(content, sources, options = {}) {
   const scopes = {};
   const seen = new Set();
   for (const scope of payload.scopes) {
-    if (!exactKeys(scope, ['key', 'summary']) || !sourceByKey.has(scope.key) || seen.has(scope.key)) {
+    const memoryList=options.auto && exactKeys(scope,['key','memories']);
+    if ((!memoryList && !exactKeys(scope, ['key', 'summary'])) || !sourceByKey.has(scope.key) || seen.has(scope.key)) {
       throw new TypeError('Memory compression response contains an unknown or repeated scope');
     }
     const source = sourceByKey.get(scope.key);
@@ -217,7 +218,29 @@ export function parseMemoryCompression(content, sources, options = {}) {
       ...options,
       ...(targetChars ? { target_chars: targetChars } : {})
     };
-    const summary = normalizedSummary(scope.summary, source.entries, scopeOptions);
+    let items = memoryList ? scope.memories : scope.summary;
+    if (options.auto && targetChars) {
+      // Keep complete facts in provider priority order. A missing group must never be invented.
+      if (typeof items === 'string') items = [items];
+      if (Array.isArray(items) && items.every(item => typeof item === 'string')) {
+        let remaining = targetChars;
+        const facts = [];
+        for (const raw of items) {
+          const item = raw.trim();
+          if (!item) continue;
+          const parts = Array.from(item).length > remaining ? item.split(/(?<=[。！？；.!?\n])/u) : [item];
+          for (const part of parts) {
+            const text = part.trim();
+            const length = Array.from(text).length;
+            if (!length || length > remaining) continue;
+            facts.push(text);
+            remaining -= length;
+          }
+        }
+        items = facts;
+      }
+    }
+    const summary = normalizedSummary(items, source.entries, scopeOptions);
     if (!summary) throw new TypeError('Memory compression summary is empty, oversized, or does not shrink the source');
     Object.defineProperty(scopes, scope.key, {
       value: { source_count: source.entries.length, source_hash: source.fingerprint, summary },

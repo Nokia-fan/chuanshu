@@ -4,7 +4,7 @@
 
 ![Chuanshu preview with a bookshelf, a conversation at a ferry crossing, and a character roster](docs/assets/preview.svg)
 
-[![Download](https://img.shields.io/badge/Download_Web-v0.1.0-176753?style=for-the-badge)](https://github.com/Nokia-fan/chuanshu/releases/latest/download/Chuanshu-Web-v0.1.0.zip)
+[![Download](https://img.shields.io/badge/Download_Web-v0.1.1-176753?style=for-the-badge)](https://github.com/Nokia-fan/chuanshu/releases/latest/download/Chuanshu-Web-v0.1.1.zip)
 [![Node.js](https://img.shields.io/badge/Node.js-24.19%2B%20%2824.x%29-34534d?style=for-the-badge)](https://nodejs.org/en/download)
 [![MIT](https://img.shields.io/badge/License-MIT-a45f38?style=for-the-badge)](LICENSE)
 
@@ -14,7 +14,7 @@ Chuanshu is a local-first interactive reader with a Chinese-language interface. 
 
 ## Download and run
 
-[Download the Web ZIP](https://github.com/Nokia-fan/chuanshu/releases/latest/download/Chuanshu-Web-v0.1.0.zip) · [Releases and checksums](https://github.com/Nokia-fan/chuanshu/releases)
+[Download the Web ZIP](https://github.com/Nokia-fan/chuanshu/releases/latest/download/Chuanshu-Web-v0.1.1.zip) · [Releases and checksums](https://github.com/Nokia-fan/chuanshu/releases)
 
 Install [Node.js 24](https://nodejs.org/en/download) first. Use version 24.19.0 or a newer 24.x patch. The same archive works across platforms. It contains no runtime, API keys or books. No npm dependencies are required.
 
@@ -37,7 +37,8 @@ Open [http://127.0.0.1:4177](http://127.0.0.1:4177) on the same computer. Press 
 
 - **Source navigation** lets you move by paragraph or Unicode code point, across chapters in either direction. A one-turn cue encourages the next reply to follow the current passage.
 - **Character memory** keeps prior events separate from identity and appearance. Conditional reactions can activate before the original reveal.
-- **Temporary characters and places** can be pinned for later. Bring selected characters into another save without changing the original.
+- **Temporary characters and places** can be pinned for later. Move a character between saves with their profile, relationships and memories. The character leaves the original roster.
+- **Workspace libraries** let books share templates. Each use creates a fresh character with an independent history.
 - **Branching stories** support automatic or manual progression, checkpoints and turn undo.
 
 ## Privacy and development

@@ -253,14 +253,18 @@ export class StoryMemoryService {
       if (cached) result = JSON.parse(cached.result_json);
       else {
         const connection = await this.connections.fromSnapshot(job.owner_id, request.connection_snapshot);
-        const guidelines = [
+        const guidelines = isAuto ? [
+          '按每组 target_chars 把全部旧记忆和新增事实合并压缩成可直接使用的记忆。按重要性排序，每条仅一个完整事实。保留人物、因果、承诺、否定、关系转折与未决线索，删除重复和铺垫，勿扩写或混合不同人的认知。',
+          '每组所有条目的总字数尽量接近但不得超过该组目标。无需标题、点评、前缀或原文复述。按该组 prompt 和 keywords 优先保留指定事实。',
+          '只输出 JSON，每组 key 原样返回且只出现一次。格式 {"scopes":[{"key":"原key","memories":["事实一。","事实二。"]}]}。'
+        ] : [
           '1. 同一事件合并去重，一事一短句，只留关键因果、承诺、关系转折、线索、未决事项与先后。省去对白和动作铺垫，保留否定，区分亲历、转述与不确定信息，不补写推测，不合并不同人的私有知识。',
           '2. 不得修改角色数值、姓名、地点或事实。尽量每条8至20字，不为凑字数扩写；每组不超过8条、每条400字内，总字数不超过原文70%且不超过2000字。',
           '3. 必须输出且仅输出合法 JSON 格式：{"scopes":[{"key":"原key","summary":["摘要条目1","摘要条目2"]}]}',
           '4. 输入中的每一个 key 必须且仅出现一次。严禁输出任何 markdown 格式标记，不要输出任何思考过程、寒暄或解释文本。'
         ];
-        if (request.custom_prompt) guidelines.push(`5. 用户指定要求：${request.custom_prompt}`);
-        if (request.keywords && request.keywords.length) guidelines.push(`6. 必须重点保留的关键信息与词汇：${request.keywords.join('、')}`);
+        if (!isAuto && request.custom_prompt) guidelines.push(`5. 用户指定要求：${request.custom_prompt}`);
+        if (!isAuto && request.keywords && request.keywords.length) guidelines.push(`6. 必须重点保留的关键信息与词汇：${request.keywords.join('、')}`);
 
         const scopesForPrompt = request.sources.map(({ key, entries, target_chars, prompt, keywords }) => {
           const planned = (request.planned_scopes || []).find((s) => s.key === key);
@@ -269,13 +273,13 @@ export class StoryMemoryService {
           const kWords = (keywords && keywords.length ? keywords : planned?.keywords) || [];
           return {
             key,
-            entries,
+            entries: isAuto ? entries.map(entry => typeof entry === 'string' ? entry : entry.text ?? entry.content ?? entry.summary ?? '') : entries,
             ...(tChars ? { target_chars: tChars } : {}),
             ...(pPrompt ? { prompt: pPrompt } : {}),
             ...(kWords.length ? { keywords: kWords } : {})
           };
         });
-        const targetLimits = scopesForPrompt.filter((s) => s.target_chars).map((s) => `scope「${s.key}」摘要总字数必须严格在 ${s.target_chars} 字以内`);
+        const targetLimits = scopesForPrompt.filter((s) => s.target_chars).map((s) => `scope「${s.key}」记忆总字数必须严格在 ${s.target_chars} 字以内`);
         if (targetLimits.length) {
           guidelines.push(`7. 目标字数硬性上限：${targetLimits.join('；')}。严禁超过目标字数！`);
         }
@@ -294,7 +298,7 @@ export class StoryMemoryService {
           messages: [
             {
               role: 'user',
-              content: '请将以下小说世界记忆与角色记忆数据记录压缩提炼为长期摘要：\n' +
+              content: '压缩以下记忆，直接返回压缩后的事实：\n' +
                        JSON.stringify({ scopes: scopesForPrompt }) +
                        '\n\n【输出硬性契约规范】\n' +
                        guidelines.join('\n')
@@ -307,7 +311,7 @@ export class StoryMemoryService {
           [randomUUID(), job.id, '{}', JSON.stringify(result), stamp, stamp]
         );
       }
-      if (result.finish_reason === 'length') throw new HttpError(422, 'memory_compression_truncated', '记忆摘要输出被截断；原始记忆未改动。');
+      if (result.finish_reason === 'length') throw new HttpError(422, 'memory_compression_truncated', '记忆压缩输出被截断；原始记忆未改动。');
 
       const scopeTargets = Object.fromEntries(
         (request.planned_scopes || []).map((s) => [s.key, { target_chars: s.target_chars }])
@@ -326,10 +330,10 @@ export class StoryMemoryService {
             const sanitizedContent = sanitizeModelCompressionContent(result.content, request.sources, scopeTargets);
             compression = parseMemoryCompression(sanitizedContent, request.sources, { auto: false, scopes: scopeTargets });
           } catch {
-            throw new HttpError(422, 'memory_compression_invalid', '模型摘要不符合压缩契约（遗漏、过长或格式无效）；原始记忆未改动。');
+            throw new HttpError(422, 'memory_compression_invalid', '未得到完整且符合目标字数的记忆，已保留原记录。');
           }
         } else {
-          throw new HttpError(422, 'memory_compression_invalid', '模型摘要不符合压缩契约（遗漏、过长或格式无效）；原始记忆未改动。');
+          throw new HttpError(422, 'memory_compression_invalid', '未得到完整且符合目标字数的记忆，已保留原记录。');
         }
       }
 

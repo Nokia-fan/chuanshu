@@ -1679,7 +1679,7 @@ test('local HTTP workflow needs no login, imports a source, stores cards, and co
 
   // Cross-book transfer must not bind a source artifact, player, location or a live NPC lifetime.
   const ferryCreate=await call('/api/v1/stories',{method:'POST',body:{workspace_id:workspace.id,document_id:longDocument.payload.document.id,
-    start_chapter_index:0,location:{path:['原车站']},characters:[{id:'from-1',fixed:{name:'苏叶',role:'记者'},temporary:{expression:'微笑'},
+    start_chapter_index:0,location:{path:['原车站']},characters:[{id:'from-1',fixed:{name:'苏叶',role:'记者',age:'29',gender:'女',mbti:'ISTJ',appearance:'长眉',body:'高挑',background:'在港口长大',description:'驻站记者'},temporary:{expression:'微笑'},
     variable:{relationship:{trust:5},memories:[{id:'old-1',source:'manual',text:'收到旧车票'},{id:'later',text:'尚未发生',known_from:{chapter_index:5,offset:2}}],
     possibilities:[{id:'p-1',condition:'被问车票',prompt:'查看票面',enabled:true}]}}]}});
   assert.equal(ferryCreate.response.status,201);
@@ -1715,7 +1715,13 @@ test('local HTTP workflow needs no login, imports a source, stores cards, and co
   assert.equal(guest.extra.chuanshu.followed,true);
   assert.equal(guest.temporaryNpc,undefined);assert.equal(guest.present,true);
   assert.deepEqual(guest.location.path,destSaved.state.world.location.path);
-  assert.equal((await call('/api/v1/stories/'+from.id)).payload.current_revision_id,from.current_revision_id);
+  assert.deepEqual(reporter.fixed,from.state.world.characters[0].fixed);
+  const sourceSaved=(await call('/api/v1/stories/'+from.id)).payload;
+  assert.equal(sourceSaved.revision,from.revision+1);
+  assert.deepEqual(sourceSaved.state.world.characters.map(c=>c.fixed.name),['路过的人']);
+  assert.equal(sourceSaved.state.world.known_character_ids.some(id=>pair.some(p=>p.id===id)),false);
+  assert.deepEqual(sourceSaved.state.cursor,from.state.cursor);
+  assert.deepEqual(sourceSaved.state.world.messages,from.state.world.messages);
   assert.equal(storyTurnUserInputs.length,originalCalls);
   const legacyAssistant=await call('/api/v1/conversations',{method:'POST',body:{workspace_id:workspace.id,title:`__story_assistant__:${story.id}`}});
   assert.equal(legacyAssistant.response.status,201);

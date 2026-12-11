@@ -65,7 +65,7 @@ function rememberAutoMemoryJob(storyId, jobId) {
   persistAutoMemoryJobIds();
 }
 const state = {
-  workspaces: [], workspaceId: '', documents: [], document: null, allDocuments: [], documentLibraryScope: 'all',
+  workspaces: [], workspaceId: '', documents: [], document: null, allDocuments: [], documentLibraryScope: 'workspace',
   chapters: [], chapter: null, readerText: '', readerEnd: 0, readerLength: 0,
   stories: [], story: null, storyTimeline: [], storyMode: 'roleplay', selectedCharacterId: '', assistantLoadedStoryId: '', characterRosterSearch: '', characterRosterFilter: 'all',
   activeView: 'reader', rightTab: 'characters', storyPane: 'roleplay', storyReaderIndex: null, storyReaderText: '', storyReaderEnd: 0, storyReaderLength: 0, storyReaderLoaded: false, storyReaderRequest: 0, storyReaderFollowsStory: true, storyReaderLastFollowOffset: -1, storyReaderFollowInFlight: false, storyBookmarkRequest: 0, selectedChapterDialogIndex: null, chapterOperationSelection: [], generationChapterSelection: [], generationTargetNames: [], 
@@ -77,10 +77,6 @@ let selectedLocationDraftId = '';
 let locationDraftDirty = false;
 let locationEditorStoryId = '';
 let pendingLocationPreview = null;
-let memoryCompressionRun = null;
-let memoryCompressionApplyRun = null;
-let memoryCompressionPreview = null;
-let memoryCompressionNotice = null;
 localStorage.setItem('cs-device-id', state.deviceId);
 
 
@@ -160,6 +156,7 @@ function recentStoryModeKey(workspaceId, storyId) {
 
 function persistRecentStorySession() {
   if (!state.workspaceId || !state.story?.id) return;
+  localStorage.removeItem('cs-reader-book:'+state.workspaceId);
   localStorage.setItem('cs-last-workspace', state.workspaceId);
   localStorage.setItem(`cs-last-story:${state.workspaceId}`, state.story.id);
   localStorage.setItem(recentStoryModeKey(state.workspaceId, state.story.id), state.storyMode);
@@ -919,6 +916,7 @@ function enterApp() {
 
 async function restoreStartupStory() {
   if (state.story || !state.workspaceId || !state.stories.length) return;
+  if (state.document && localStorage.getItem('cs-reader-book:'+state.workspaceId)===state.document.id) return;
   const rememberedId = localStorage.getItem(`cs-last-story:${state.workspaceId}`) || '';
   const remembered = state.stories.find((story) => story.id === rememberedId);
   if (rememberedId && !remembered) localStorage.removeItem(`cs-last-story:${state.workspaceId}`);
@@ -999,7 +997,7 @@ async function loadWorkspaces(preferredId = '') {
   for (const workspace of state.workspaces) select.append(option(workspace.id, workspace.name));
   const requestedId = preferredId || state.workspaceId || localStorage.getItem('cs-last-workspace') || '';
   const selected = state.workspaces.some((workspace) => workspace.id === requestedId) ? requestedId : state.workspaces[0]?.id || '';
-  state.workspaceId = selected;
+  if(!selected)state.workspaceId='';
   select.value = selected;
   renderWorkspacePicker();
   if (selected) await selectWorkspace(selected);
@@ -1011,19 +1009,25 @@ async function loadWorkspaces(preferredId = '') {
 }
 
 async function selectWorkspace(workspaceId) {
-  if (state.workspaceId !== workspaceId) { state.document = null; state.story = null; state.conversation = null;state.assistantLoadedStoryId='';state.storyMode='roleplay';state.selectedCharacterId=''; }
+  if (state.workspaceId !== workspaceId) { ++documentGeneration;++storyOpenGeneration;resetBookTools();state.templates=[];state.chapters=[];$('#candidate-depot-dialog')?.close();state.document = null; state.story = null; state.conversation = null;state.assistantLoadedStoryId='';state.storyMode='roleplay';state.selectedCharacterId=''; }
   state.workspaceId = workspaceId;
   if (workspaceId) localStorage.setItem('cs-last-workspace', workspaceId);
   const workspace = state.workspaces.find((item) => item.id === workspaceId);
   $('#workspace-description').textContent = workspace?.description || '';
   $('#active-context').textContent = workspace?.name || '选择一个工作区开始';
   $('#workspace-current-name').textContent = workspace?.name || '选择工作区';
-  state.documents = await request(`/api/v1/documents?workspace_id=${encodeURIComponent(workspaceId)}`);
+  const books = await request(`/api/v1/documents?workspace_id=${encodeURIComponent(workspaceId)}`);
+  if(state.workspaceId!==workspaceId)return;
+  state.documents=books;
   renderDocuments();
   renderDocumentScopes();
   await Promise.all([loadStories(), loadConversations()]);
+  if(state.workspaceId!==workspaceId)return;
   if (state.document && !state.documents.some((item) => item.id === state.document.id)) state.document = null;
-  if (!state.document && state.documents.length) await openDocument(state.documents[0].id);
+  if (!state.document && state.documents.length) {
+    const last=localStorage.getItem('cs-book:'+workspaceId);
+    await openDocument(state.documents.find(doc=>doc.id===last)?.id || state.documents[0].id,{initial:true});
+  }
   if (!state.document) showView('reader');
   renderStatusLights();
 }
@@ -1079,6 +1083,7 @@ $('#delete-workspace').addEventListener('click', async () => {
 });
 
 function renderDocuments() {
+  renderBookSwitches();
   const list = $('#document-list');
   list.replaceChildren();
   $('#document-count').textContent = String(state.documents.length);
@@ -1097,7 +1102,7 @@ function renderDocuments() {
       list.append(row);
     }
   }
-  renderUnifiedDocuments(state.documentLibraryScope || 'all').catch(() => {});
+  if($('#library-picker-dialog')?.open)renderUnifiedDocuments(state.documentLibraryScope).catch(() => {});
 }
 
 async function renderUnifiedDocuments(scope = state.documentLibraryScope || 'all') {
@@ -1109,6 +1114,7 @@ async function renderUnifiedDocuments(scope = state.documentLibraryScope || 'all
   if (!container) return;
   container.replaceChildren();
 
+  const requestedWorkspace=state.workspaceId;
   let docs = [];
   try {
     if (scope === 'all') {
@@ -1121,6 +1127,8 @@ async function renderUnifiedDocuments(scope = state.documentLibraryScope || 'all
     return;
   }
 
+  if(scope!==state.documentLibraryScope || requestedWorkspace!==state.workspaceId)return;
+  container.replaceChildren();
   if (!docs.length) {
     const emptyHint = scope === 'all'
       ? '作品库中暂无任何作品。点击右上角“＋ 导入作品”开始。'
@@ -1142,7 +1150,7 @@ async function renderUnifiedDocuments(scope = state.documentLibraryScope || 'all
 
     const titleEl = node('strong', 'story-card-title', `📖 ${doc.title}`);
     const wsCount = Number(doc.workspace_count ?? (Array.isArray(doc.workspace_ids) ? doc.workspace_ids.length : 1)) || 1;
-    const badgeText = inCurrentWs ? '当前工作区已包含' : '未在此工作区';
+    const badgeText = doc.id===state.document?.id?'当前作品':inCurrentWs ? '本工作区' : '未在此工作区';
     const metaParts = [
       badgeText,
       `关联 ${wsCount} 个工作区`,
@@ -1313,49 +1321,117 @@ $('#paste-import-form').addEventListener('submit', async (event) => {
   } catch (error) { showToast(error.message, 'error'); }
 });
 
-async function openDocument(documentId) {
-  const documentChanged = state.document?.id !== documentId;
-  state.document = state.documents.find((item) => item.id === documentId) || await request(`/api/v1/documents/${encodeURIComponent(documentId)}`);
-  if (documentChanged) {
-    state.chapterOperationSelection = [];
-    state.generationChapterSelection = [];
+let documentGeneration=0;
+let chapterGeneration=0;
+function renderBookSwitches(){
+  for(const select of $$('[data-book-switch]')){
+    select.closest('label').hidden=state.documents.length<2;
+    select.replaceChildren(...state.documents.map(doc=>option(doc.id,doc.title)));
+    select.value=state.document?.id||'';
+  }
+}
+for(const select of $$('[data-book-switch]')){
+  select.onchange=async()=>{
+    const next=select.value;
+    try {await openDocument(next,{creating:select.dataset.bookSwitch==='create'});}
+    catch(error){renderBookSwitches();showToast(error.message,'error');}
+  };
+}
+function resetBookTools(){
+  clearTimeout(saveReaderProgress.timer);
+  ++searchSequence;
+  ++chapterGeneration;
+  state.chapterOperationSelection=[];
+  state.generationChapterSelection=[];
+  chosenWorkspaceRoles.clear();updateChosenRoles();
+  state.generationTargetNames=[];
+  $('#generation-target-names').value='';$('#generation-terms').value='';
+  $('#character-json-editor').value='';delete $('#character-json-editor').dataset.artifactId;
+  state.artifacts=[];
+  state.chapter=null;
+  state.readerText='';
+  state.readerEnd=0;
+  $('#reader-content').replaceChildren();
+  $('#chapter-picker-search').value='';
+  $('#story-chapter-picker-batch')?.remove();
+  $('#reader-search-input').value='';
+  $('#search-results').replaceChildren();
+  setHidden($('#search-results'),true);
+  $('#generation-candidates').replaceChildren();
+  $('#story-card-library').replaceChildren();
+}
+async function openDocument(documentId,{creating=false,storyOpening=false,initial=false}={}) {
+  const generation=++documentGeneration;
+  const workspace=state.workspaceId;
+  const valid=()=>generation===documentGeneration && workspace===state.workspaceId;
+  if(!storyOpening)++storyOpenGeneration;
+  const changed=state.document?.id!==documentId;
+  if(changed && state.chapter && state.activeView==='reader' && state.document){
+    clearTimeout(saveReaderProgress.timer);
+    await saveReaderProgress().catch(()=>{});
+    if(!valid())return;
+  }
+  const doc=state.documents.find(item=>item.id===documentId);
+  if(!doc)throw new Error('作品已移出工作区，请重新选择。');
+  const pages=[];
+  let offset=0;
+  while(valid()){
+    const page=await request('/api/v1/documents/'+encodeURIComponent(documentId)+'/chapters?offset='+offset+'&limit=500');
+    if(!valid())return;
+    pages.push(...page.items);
+    offset+=page.items.length;
+    if(!page.items.length||offset>=page.total)break;
+  }
+  const progress=await request('/api/v1/reader-progress?workspace_id='+encodeURIComponent(workspace)+'&document_id='+encodeURIComponent(documentId));
+  if(!valid())return;
+  const saved=progress.find(item=>item.device_id===state.deviceId)||progress[0];
+  const first=pages.find(chapter=>chapter.chapter_index===saved?.chapter_index)||pages[0];
+  const start=first?.chapter_index===saved?.chapter_index ? Number(saved?.offset)||0 : 0;
+  const text=first?await request('/api/v1/chapters/'+encodeURIComponent(first.id)+'/text?start='+start):null;
+  if(!valid())return;
+  if(changed){
+    resetBookTools();
+    if(!storyOpening && state.story?.document_id!==documentId){
+      state.story=null;
+      state.selectedCharacterId='';
+      state.assistantLoadedStoryId='';
+      state.renderedStoryId='';
+      state.storyMode='roleplay';
+      state.storyPane='roleplay';
+      state.storyReaderLoaded=false;
+      state.storyReaderText='';
+      state.storyReaderIndex=null;
+      state.selectedChapterDialogIndex=null;
+      $('#story-action').value='';
+    }
+  }
+  state.document=doc;
+  state.chapters=pages;
+  localStorage.setItem('cs-book:'+workspace,documentId);
+  if(!initial&&!storyOpening){
+    localStorage.setItem('cs-reader-book:'+workspace,documentId);
+    localStorage.removeItem('cs-last-story:'+workspace);
   }
   renderDocuments();
-  $('#current-document-label').textContent = state.document.title;
+  $('#current-document-label').textContent=doc.title;
+  $('#reader-title').textContent=doc.title;
   $('#library-picker-dialog')?.close();
-  $('#reader-title').textContent = state.document.title;
-  $('#bookmark-button').disabled = false;
-  $('#reader-search-toggle').disabled = false;
-  const pages = [];
-  let offset = 0;
-  let total = Infinity;
-  while (offset < total) {
-    const page = await request(`/api/v1/documents/${encodeURIComponent(documentId)}/chapters?offset=${offset}&limit=500`);
-    pages.push(...page.items);
-    total = page.total;
-    offset += page.items.length;
-    if (!page.items.length) break;
-  }
-  state.chapters = pages;
-  loadCardLibrary().catch((error) => showToast(error.message, 'error'));
-  const selector = $('#chapter-select');
-  const startSelector = $('#story-start-chapter');
-  selector.replaceChildren(); startSelector.replaceChildren();
-  for (const chapter of pages) {
-    selector.append(option(String(chapter.chapter_index), chapterDisplayName(chapter)));
-    startSelector.append(option(String(chapter.chapter_index), chapterDisplayName(chapter)));
-  }
+  $('#bookmark-button').disabled=!first;
+  $('#reader-search-toggle').disabled=!first;
+  const selector=$('#chapter-select');
+  selector.replaceChildren(...pages.map(chapter=>option(String(chapter.chapter_index),chapterDisplayName(chapter))));
+  fillStoryChapters();
   fillGenerationChapters();
-  if (!pages.length) { $('#reader-content').textContent = '没有可显示章节。'; return; }
-  const progress = await request(`/api/v1/reader-progress?workspace_id=${encodeURIComponent(state.workspaceId)}&document_id=${encodeURIComponent(documentId)}`);
-  const saved = progress.find((item) => item.device_id === state.deviceId) || progress[0];
-  const initialIndex = saved && pages.some((chapter) => chapter.chapter_index === saved.chapter_index) ? saved.chapter_index : pages[0].chapter_index;
-  await openChapter(initialIndex, saved?.offset || 0);
-  renderRightPanel('chapters');
-  showView('reader');
+  if(first)await openChapter(first.chapter_index,start,null,text);
+  else $('#reader-content').textContent='没有可显示章节。';
+  if(!valid())return;
+  if(storyOpening) return;
+  loadCardLibrary().catch(error=>showToast(error.message,'error'));
+  showView(creating?'story':'reader');
 }
 
-async function openChapter(index, offset = 0, findRange = null) {
+async function openChapter(index, offset = 0, findRange = null, prefetched=null) {
+  const generation=++chapterGeneration;
   const chapter = state.chapters.find((item) => item.chapter_index === Number(index));
   if (!chapter) return;
   state.chapter = chapter;
@@ -1365,7 +1441,9 @@ async function openChapter(index, offset = 0, findRange = null) {
   state.readerEnd = 0;
   state.readerLength = Number(chapter.codepoint_length) || 0;
   const loadFrom = findRange ? Math.max(0, findRange.start - 5000) : Math.max(0, Number(offset) || 0);
-  const result = await request(`/api/v1/chapters/${encodeURIComponent(chapter.id)}/text?start=${loadFrom}`);
+  const result = prefetched || await request(`/api/v1/chapters/${encodeURIComponent(chapter.id)}/text?start=${loadFrom}`);
+  if(generation!==chapterGeneration)return;
+  state.readerStart=loadFrom;
   state.readerText = result.text;
   state.readerEnd = result.end;
   renderReaderText();
@@ -1374,6 +1452,7 @@ async function openChapter(index, offset = 0, findRange = null) {
   setHidden($('#load-more-text'), state.readerEnd >= state.readerLength);
   setHidden($('#next-chapter-from-reader'), state.readerEnd < state.readerLength || chapter.chapter_index >= state.chapters.length - 1);
   window.setTimeout(() => {
+    if(generation!==chapterGeneration)return;
     if (findRange) scrollReaderTo(findRange.start - loadFrom);
     else if (offset > 0) scrollReaderTo(Number(offset) - loadFrom);
     saveReaderProgress().catch(() => {});
@@ -1388,7 +1467,9 @@ async function documentBookmarks() {
 
 async function updateBookmarkButton() {
   if (!state.chapter) return;
+  const chapterBefore=state.chapter;
   const items = await documentBookmarks();
+  if(chapterBefore!==state.chapter)return;
   const saved = items.some((item) => Number(item.chapter_index) === Number(state.chapter.chapter_index));
   $('#bookmark-button').textContent = saved ? '★ 已书签' : '☆ 书签';
 }
@@ -1407,7 +1488,7 @@ async function saveReaderProgress() {
   const article = $('#reader-content');
   const ratio = article.scrollHeight > article.clientHeight
     ? article.scrollTop / (article.scrollHeight - article.clientHeight) : 0;
-  const offset = Math.min(state.readerEnd, Math.max(0, Math.floor(ratio * state.readerEnd)));
+  const offset = Math.min(state.readerEnd, Math.max(0, (state.readerStart||0)+Math.floor(ratio * (state.readerEnd-(state.readerStart||0)))));
   await request('/api/v1/reader-progress', { method: 'PUT', body: {
     workspace_id: state.workspaceId, document_id: state.document.id, device_id: state.deviceId,
     chapter_index: state.chapter.chapter_index, offset
@@ -1421,8 +1502,10 @@ $('#reader-content').addEventListener('scroll', () => {
   saveReaderProgress.timer = setTimeout(() => saveReaderProgress().catch(() => {}), 450);
 });
 $('#load-more-text').addEventListener('click', async () => {
+  const generation=chapterGeneration;
   try {
     const result = await request(`/api/v1/chapters/${encodeURIComponent(state.chapter.id)}/text?start=${state.readerEnd}`);
+    if (generation!==chapterGeneration)return;
     state.readerText += result.text;
     state.readerEnd = result.end;
     renderReaderText();
@@ -2089,7 +2172,34 @@ function onRosterClick(button, run) {
 }
 
 const placesDialog=$('#place-memory-dialog');
+const placeEditor=$('#place-editor');
+function editPlace(item=null){
+  placeEditor.hidden=false;
+  placeEditor.dataset.id=item?.id||'';
+  placeEditor.dataset.revision=String(state.story.revision);
+  $('#places-status').textContent='';
+  $('#place-parent').value=(item?.path||[]).slice(0,-1).join(' / ');
+  $('#place-parent').readOnly=!!item;
+  $('#place-parent-label').hidden=!!item&&item.path.length===1;
+  $('#place-name').value=item?.path.at(-1)||'';
+  $('#place-description').value=item?.description||'';
+  $('#place-favorite').checked=item?.favorite??true;
+  $('#place-name').focus();
+}
+$('#place-create').onclick=()=>editPlace();
+$('#place-cancel').onclick=()=>{placeEditor.hidden=true;};
+placeEditor.onsubmit=event=>{
+  event.preventDefault();
+  const id=placeEditor.dataset.id;
+  if(String(state.story.revision)!==placeEditor.dataset.revision){
+    $('#places-status').textContent='存档已更新，请重新打开地点再修改。';return;
+  }
+  savePlaces({op:id?'update':'create',id,name:$('#place-name').value,
+    parent:$('#place-parent').value.split('/').map(part=>part.trim()).filter(Boolean),
+    description:$('#place-description').value,favorite:$('#place-favorite').checked});
+};
 function openPlaces(){
+  placeEditor.hidden=true;
   if(!state.story)return;
   placesDialog.dataset.story=state.story.id;
   $('#places-status').textContent='';
@@ -2121,12 +2231,27 @@ function renderPlaces(){
     info.append(meta,title);
     if(item.description){description.textContent=item.description;info.append(description);}
     card.append(info);
+    const actions=node('div','place-actions');
+    if(item.id){
+      const edit=node('button','','编辑');
+      edit.type='button';edit.onclick=()=>editPlace(item);actions.append(edit);
+      if(!here(item)){
+        const remove=node('button','','删除');remove.type='button';
+        remove.onclick=()=>{
+          if(remove.dataset.confirm) return savePlaces({op:'delete',id:item.id});
+          remove.dataset.confirm='yes';remove.textContent='确认删除';
+          remove.onblur=()=>{delete remove.dataset.confirm;remove.textContent='删除';};
+        };
+        actions.append(remove);
+      }
+    }
+    card.append(actions);
     if(enabled){
       const pin=document.createElement('button');
       pin.type='button';pin.className='secondary';pin.textContent=item.favorite?'★ 取消收藏':'☆ 收藏';
       pin.setAttribute('aria-pressed',String(!!item.favorite));
       pin.addEventListener('click',()=>savePlaces({id:item.id,favorite:!item.favorite}));
-      card.append(pin);
+      actions.prepend(pin);
     }
     list.append(card);
   }
@@ -2136,19 +2261,20 @@ async function savePlaces(patch){
   if(!story || story.id!==placesDialog.dataset.story || placesDialog.dataset.busy)return;
   placesDialog.dataset.busy='true';
   $('#places-status').textContent='正在保存…';
-  placesDialog.querySelectorAll('input,button:not(#places-close)').forEach(el=>el.disabled=true);
+  placesDialog.querySelectorAll('input,textarea,button:not(#places-close)').forEach(el=>el.disabled=true);
   try{
     const saved=await request('/api/v1/stories/'+encodeURIComponent(story.id)+'/edits',{method:'POST',body:{
       base_revision:story.revision,target:'place_memory',patch
     }});
     if(state.story!==story)return;
     state.story=saved;
+    placeEditor.hidden=true;
     renderStory();
     $('#places-status').textContent='已保存';
   }catch(error){$('#places-status').textContent=error.message;}
   finally{
     delete placesDialog.dataset.busy;
-    placesDialog.querySelectorAll('input,button').forEach(el=>el.disabled=false);
+    placesDialog.querySelectorAll('input,textarea,button').forEach(el=>el.disabled=false);
     if(placesDialog.open)renderPlaces();
   }
 }
@@ -2276,7 +2402,7 @@ ferryApply.onclick=async()=>{
       state.story=result.story;state.selectedCharacterId=result.imported[0].id;renderStory();
     }
     if(ticket===ferryRead)ferry.close();
-    showToast('已引渡 '+result.imported.length+' 名角色，原存档已保留。');
+    showToast('已引渡 '+result.imported.length+' 名角色，已从来源存档移出。');
     void loadStories().catch(()=>{});
   }catch(error){if(ticket===ferryRead)ferryStatus.textContent=error.message;}
   finally{for(const el of ferry.querySelectorAll('button,input,select'))el.disabled=false;}
@@ -2916,82 +3042,43 @@ function memoryCompressionScopeLabel(key, story) {
   return key;
 }
 
-function validMemoryCompressionResult(result) {
-  const scopes = result?.compression?.scopes;
-  return result?.compression?.version === 1
-    && scopes && typeof scopes === 'object' && !Array.isArray(scopes) && Object.keys(scopes).length > 0
-    && Number.isFinite(result.source_chars) && Number.isFinite(result.summary_chars)
-    && Object.values(scopes).every((scope) => Number.isSafeInteger(scope?.source_count)
-      && typeof scope.source_hash === 'string'
-      && Array.isArray(scope.summary) && scope.summary.length > 0
-      && scope.summary.every((item) => typeof item === 'string'));
-}
-
 function refreshStoryMemoryCompressionUI() {
   refreshAutoCompressUI();
-  const start = $('#story-memory-compression-start');
-  if (!start) return;
   const story = state.story;
   const eligibility = $('#story-memory-compression-eligibility');
-  const status = $('#story-memory-compression-status');
-  const previewPanel = $('#story-memory-compression-preview');
-  if (!story) {
-    start.disabled = true;
-    eligibility.textContent = '请先打开一个故事。';
-    status.textContent = '';
-    setHidden(previewPanel, true);
-    return;
-  }
+  if (!eligibility) return;
+  eligibility.replaceChildren();
+  if (!story) return;
+  const world = story.state.world;
   const scopes = storyMemoryCompressionScopes(story);
-  const world = story.state?.world || {};
-  const thresholdScopes = scopes.filter((scope) => scope.entries.length >= 8 && scope.chars >= 600);
-  const uncompressedScopes = thresholdScopes.filter((scope) => typeof world.memoryCompression?.scopes?.[scope.key]?.source_hash !== 'string');
-  const summaryScopes = scopes.filter((scope) => typeof world.memoryCompression?.scopes?.[scope.key]?.source_hash === 'string');
-  const pendingManualScopes = thresholdScopes.filter((scope) => typeof world.memoryCompression?.scopes?.[scope.key]?.source_hash === 'string');
-  const autoConfig = world.memoryConfig?.auto_compress || {};
-  const autoWorld = { enabled: autoConfig.world?.enabled ?? true, trigger_chars: autoConfig.world?.trigger_chars ?? 600 };
-  const autoPersonal = { enabled: autoConfig.personal?.enabled ?? autoConfig.character?.enabled ?? true, trigger_chars: autoConfig.personal?.trigger_chars ?? autoConfig.character?.trigger_chars ?? 400 };
+  const summaryScopes = scopes.filter(scope => world.memoryCompression?.scopes?.[scope.key]?.source_hash);
+  const config = world.memoryConfig?.auto_compress || {};
   const refreshId = String(Number(eligibility.dataset.refreshId || 0) + 1);
   eligibility.dataset.refreshId = refreshId;
-  const isCurrentRefresh = () => eligibility.dataset.refreshId === refreshId && state.story === story;
-  const run = memoryCompressionRun?.storyId === story.id ? memoryCompressionRun : null;
-  const preview = memoryCompressionPreview?.storyId === story.id ? memoryCompressionPreview : null;
-  const applying = Boolean(preview && memoryCompressionApplyRun?.preview === preview);
   const renderEligibility = (states = new Map()) => {
-    eligibility.textContent = scopes.length
-      ? `${scopes.map((scope) => {
-        const qualifies = scope.entries.length >= 8 && scope.chars >= 600;
-        const saved = world.memoryCompression?.scopes?.[scope.key];
-        const check = states.get(scope.key);
-        const state = typeof saved?.source_hash !== 'string' ? 'none'
-          : check?.fullMatches ? 'same'
-            : check?.prefixMatches === true ? 'tail'
-              : check?.prefixMatches === false ? 'changed' : check ? 'unknown' : 'checking';
-        const auto = scope.key === 'world' ? autoWorld : autoPersonal;
-        const diagnostic = diagnoseMemoryCompressionScope({ entries: scope.entries, saved, check, config: auto });
-        const detail = !qualifies ? ''
-          : typeof saved?.source_hash !== 'string' ? '（可手动整理）'
-            : state === 'same' ? '（已整理，来源未变化）'
-              : state === 'tail' || state === 'changed' ? '（手动整理范围有未覆盖内容）'
-                : state === 'unknown' ? '（摘要来源暂时无法核实）'
-                  : '（正在核对摘要来源）';
-        const coverage = state === 'none' ? '0 条 / 0 字，摘要 0 字'
-          : state === 'unknown' || state === 'checking' ? '暂无法核实'
-            : state === 'changed' ? '来源已变化，当前缓存未计入覆盖'
-              : `${diagnostic.coveredCount} 条 / ${diagnostic.coveredChars} 字，摘要 ${diagnostic.summaryChars} 字`;
-        const autoDetail = `后台自动压缩${diagnostic.autoEnabled ? '启用' : '已停用'}：原始 ${diagnostic.rawCount} 条 / ${diagnostic.rawChars} 字；摘要覆盖 ${coverage}；未压缩尾部 ${diagnostic.tailCount} 条 / ${formatAutoMemoryTailThreshold(diagnostic.tailChars, diagnostic.autoTrigger, diagnostic.autoEnabled)}`;
-        return `${memoryCompressionScopeLabel(scope.key, story)} ${scope.entries.length} 条 / ${scope.chars} 字${detail} · ${autoDetail}`;
-      }).join('；')}。每个范围需单独达到 8 条且 600 字。`
-      : '当前没有可见的长期记忆；单个世界或角色范围需达到 8 条且 600 字。';
+    eligibility.replaceChildren();
+    if (!scopes.length) eligibility.append(node('p','muted tiny','还没有记忆。'));
+    for (const scope of scopes) {
+      const isWorld = scope.key === 'world';
+      const settings = (isWorld ? config.world : config.personal ?? config.character) || {};
+      const trigger = settings.trigger_chars || (isWorld ? 600 : 400);
+      const target = settings.target_chars || (isWorld ? 250 : 150);
+      const saved = world.memoryCompression?.scopes?.[scope.key];
+      const check = states.get(scope.key);
+      const info = diagnoseMemoryCompressionScope({entries:scope.entries,saved,check,config:settings});
+      const used = info.tailChars + (info.coveredCount ? info.summaryChars : 0);
+      const row = node('details','memory-usage-row');
+      const line = node('summary','',memoryCompressionScopeLabel(scope.key,story)+' · '+(info.autoEnabled
+        ? formatAutoMemoryTailThreshold(used,trigger,true)+' → '+target+' 字'
+        : used+' 字 · 已暂停'));
+      const items = info.coveredCount ? [...saved.summary,...scope.entries.slice(info.coveredCount)] : scope.entries;
+      row.append(line,node('p','',items.map(item=>String(item.text ?? item.content ?? item.summary ?? item)).join('\n')));
+      eligibility.append(row);
+    }
   };
-  renderEligibility();
-  start.disabled = true;
-  start.textContent = run ? '正在整理…' : '整理记忆';
-  setHidden(previewPanel, !preview);
-  status.textContent = memoryCompressionNotice?.storyId === story.id
-    ? memoryCompressionNotice.message
-    : run?.message || (summaryScopes.length ? '正在核对已整理记忆的来源是否变化…' : '');
-  if (summaryScopes.length) {
+  if (!summaryScopes.length) {renderEligibility();return;}
+  eligibility.textContent = '正在读取当前记忆…';
+  {
     const canonicalJson = (value) => {
       const canonicalize = (item) => {
         if (item === null || typeof item === 'string' || typeof item === 'boolean') return item;
@@ -3023,34 +3110,9 @@ function refreshStoryMemoryCompressionUI() {
         return [scope.key, null];
       }
     })).then((checks) => {
-      if (!isCurrentRefresh()) return;
-      const states = new Map(checks);
-      renderEligibility(states);
-      const readyScopes = [...uncompressedScopes, ...pendingManualScopes.filter((scope) => states.get(scope.key)?.fullMatches === false)];
-      const unknownScopes = pendingManualScopes.filter((scope) => !states.get(scope.key));
-      start.disabled = Boolean(run || preview || applying || !readyScopes.length);
-      if (!memoryCompressionNotice?.storyId || memoryCompressionNotice.storyId !== story.id) {
-        status.textContent = run?.message || (unknownScopes.length ? '部分已整理范围无法在浏览器核对；请以服务端状态为准。' : '');
-      }
+      if (eligibility.dataset.refreshId === refreshId && state.story === story) renderEligibility(new Map(checks));
     });
-  } else {
-    start.disabled = Boolean(run || preview || applying || !uncompressedScopes.length);
   }
-  if (!preview) return;
-  $('#story-memory-compression-counts').textContent = `原记忆 ${preview.result.source_chars} 字符 → 摘要 ${preview.result.summary_chars} 字符。`;
-  const scopesContainer = $('#story-memory-compression-scopes');
-  scopesContainer.replaceChildren();
-  for (const [key, scope] of Object.entries(preview.result.compression.scopes)) {
-    const card = node('section', 'character-state-card');
-    card.append(node('strong', '', memoryCompressionScopeLabel(key, story)));
-    card.append(node('p', 'muted tiny', `覆盖 ${scope.source_count} 条原记忆`));
-    const list = node('ul', 'generation-citations');
-    for (const summary of scope.summary) list.append(node('li', '', summary));
-    card.append(list);
-    scopesContainer.append(card);
-  }
-  $('#story-memory-compression-confirm').disabled = applying;
-  $('#story-memory-compression-cancel').disabled = applying;
 }
 
 function refreshAutoCompressUI() {
@@ -3137,7 +3199,7 @@ $('#save-auto-compress-settings')?.addEventListener('click', async () => {
 
   try {
     const currentMemoryConfig = state.story.state?.world?.memoryConfig || {};
-    const updated = await request(`/api/v1/stories/${encodeURIComponent(state.story.id)}/edits`, {
+    const updated = await request('/api/v1/stories/'+encodeURIComponent(state.story.id)+'/edits', {
       method: 'POST',
       body: {
         base_revision: state.story.revision,
@@ -3150,6 +3212,7 @@ $('#save-auto-compress-settings')?.addEventListener('click', async () => {
         }
       }
     });
+    if(state.story?.id!==updated.id || state.story.revision>updated.revision)return;
     state.story = updated;
     refreshStoryMemoryCompressionUI();
     void checkAutoMemoryCompression(updated.id, updated.revision);
@@ -3720,7 +3783,8 @@ async function loadStories() {
     const chapterText = story.state?.cursor?.chapter_title ? `章节：${story.state.cursor.chapter_title}` : '未定位章节';
     const revText = story.revision ? `r${story.revision}` : '';
     const dateText = story.updated_at ? new Date(story.updated_at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
-    const metaParts = [chapterText, revText, dateText].filter(Boolean).join(' · ');
+    const bookTitle=state.documents.find(book=>book.id===story.document_id)?.title;
+    const metaParts = [bookTitle,chapterText, revText, dateText].filter(Boolean).join(' · ');
 
     const titleEl = node('strong', 'story-card-title', titleText);
     const metaEl = node('span', 'story-card-meta muted tiny', metaParts);
@@ -3796,78 +3860,6 @@ $('#save-story-step-settings')?.addEventListener('click', async () => {
   }
 });
 
-$('#story-memory-compression-start')?.addEventListener('click', async () => {
-  const story = state.story;
-  if (!story || memoryCompressionRun?.storyId === story.id || memoryCompressionPreview?.storyId === story.id) return;
-  if (!storyMemoryCompressionScopes(story).some((scope) => scope.entries.length >= 8 && scope.chars >= 600)) return;
-  const storyId = story.id;
-  const run = { storyId, baseRevision: story.revision, message: '正在创建记忆整理任务…' };
-  memoryCompressionRun = run;
-  memoryCompressionNotice = { storyId, message: run.message };
-  refreshStoryMemoryCompressionUI();
-  try {
-    const queued = await request(`/api/v1/stories/${encodeURIComponent(storyId)}/memory-compression-jobs`, {
-      method: 'POST',
-      body: { base_revision: run.baseRevision, request_id: crypto.randomUUID() }
-    });
-    if (!queued?.job_id) throw new Error(queued?.error?.message || queued?.message || '记忆整理任务未返回 job_id。');
-    run.message = '正在等待记忆摘要生成…';
-    memoryCompressionNotice = { storyId, message: run.message };
-    refreshStoryMemoryCompressionUI();
-    const job = await waitForJobResult(queued.job_id, 'story_memory_compression');
-    run.lastJob=job;
-    if (job?.status !== 'ready') throw new Error(job?.error?.message || `记忆整理任务未成功完成（${job?.status || '未知状态'}）。`);
-    if (!validMemoryCompressionResult(job.result)) throw new Error('记忆整理任务返回的摘要格式无效。');
-    if (state.story?.id !== storyId) return;
-    memoryCompressionPreview = { storyId, baseRevision: run.baseRevision, jobId: queued.job_id, result: job.result };
-    memoryCompressionNotice = { storyId, message: `摘要已生成，请逐条检查后确认应用。 · ${formatJobTiming(job)}` };
-  } catch (error) {
-    if (state.story?.id === storyId) memoryCompressionNotice = { storyId, message: `${error.message} · ${formatJobTiming(error.duration_ms!=null||error.queue_duration_ms!=null?error:run.lastJob||error)}` };
-  } finally {
-    if (memoryCompressionRun === run) memoryCompressionRun = null;
-    refreshStoryMemoryCompressionUI();
-  }
-});
-
-$('#story-memory-compression-cancel')?.addEventListener('click', () => {
-  const preview = memoryCompressionPreview;
-  if (!preview || preview.storyId !== state.story?.id || memoryCompressionApplyRun?.preview === preview) return;
-  memoryCompressionPreview = null;
-  memoryCompressionNotice = { storyId: preview.storyId, message: '预览已关闭；原始记忆与故事记录保持不变。' };
-  refreshStoryMemoryCompressionUI();
-});
-
-$('#story-memory-compression-confirm')?.addEventListener('click', async () => {
-  const preview = memoryCompressionPreview;
-  if (!preview || preview.storyId !== state.story?.id || memoryCompressionApplyRun?.preview === preview) return;
-  const applying = { storyId: preview.storyId, preview };
-  memoryCompressionApplyRun = applying;
-  memoryCompressionNotice = { storyId: preview.storyId, message: '正在保存记忆摘要…' };
-  refreshStoryMemoryCompressionUI();
-  try {
-    const updated = await request(`/api/v1/stories/${encodeURIComponent(preview.storyId)}/memory-compression`, {
-      method: 'POST',
-      body: { base_revision: preview.baseRevision, job_id: preview.jobId }
-    });
-    if (!updated || String(updated.id) !== String(preview.storyId)) throw new Error('记忆摘要已提交，但服务端未返回当前故事。');
-    memoryCompressionPreview = null;
-    if (state.story?.id === preview.storyId) {
-      state.story = updated;
-      memoryCompressionNotice = { storyId: preview.storyId, message: '摘要已应用；原始记忆与故事记录保留。' };
-      renderStory();
-      renderRightPanel(state.rightTab);
-      showToast('记忆摘要已应用；原始记忆与故事记录保留。');
-    } else {
-      memoryCompressionNotice = { storyId: preview.storyId, message: '摘要已应用；重新打开故事即可读取更新后的修订。' };
-    }
-  } catch (error) {
-    memoryCompressionNotice = { storyId: preview.storyId, message: error.message };
-  } finally {
-    if (memoryCompressionApplyRun === applying) memoryCompressionApplyRun = null;
-    refreshStoryMemoryCompressionUI();
-  }
-});
-
 $('#create-story-button').addEventListener('click', async () => {
   if (!state.workspaceId || !state.document) { showToast('先选择工作区和作品。', 'error'); return; }
   try {
@@ -3886,13 +3878,15 @@ $('#create-story-button').addEventListener('click', async () => {
       advance_paragraphs: advanceParagraphs,
       source_window_chars: advanceChars,
       player: { name: $('#player-name').value || '玩家', background: $('#player-background').value },
-      artifact_ids: selectedArtifactIds(), world: { ...world, ...(String($('#story-initial-time').value || '').trim() ? { time: String($('#story-initial-time').value).trim() } : {}) }
+      artifact_ids: selectedArtifactIds(), workspace_roles:[...chosenWorkspaceRoles.values()].map(item=>item.ref), world: { ...world, ...(String($('#story-initial-time').value || '').trim() ? { time: String($('#story-initial-time').value).trim() } : {}) }
     } });
     state.rightTab = 'characters';
     persistRecentStorySession();
     state.sideChapterIndex = Number(state.story.state?.cursor?.chapter_index ?? 0);
     state.sideChapterLoaded = false;
     await loadStories(); renderStory(); await loadStoryCheckpoints();
+    chosenWorkspaceRoles.clear();updateChosenRoles();
+    void checkAutoMemoryCompression(state.story.id,state.story.revision);
     queueAutomaticStoryPrefetch(state.story);
     showToast('故事已创建。');
   } catch (error) { showToast(error.message, 'error'); }
@@ -4046,7 +4040,7 @@ async function loadCardLibrary() {
   const documentId = state.document.id;
   const [artifacts, recovery] = await Promise.all([
     request(`/api/v1/documents/${encodeURIComponent(documentId)}/artifacts`),
-    request(`/api/v1/generation-candidates?document_id=${encodeURIComponent(documentId)}&limit=40`)
+    request(`/api/v1/generation-candidates?workspace_id=${encodeURIComponent(state.workspaceId)}&document_id=${encodeURIComponent(documentId)}&limit=40`)
       .catch((error) => ({ candidates: [], jobs: [], error }))
   ]);
   if (state.document?.id !== documentId) return;
@@ -4178,7 +4172,7 @@ async function restoreGenerationDialogCandidates(documentId = state.document?.id
   if (generationDialogIsRunning()) return;
   let payload;
   try {
-    payload = await request(`/api/v1/generation-candidates?document_id=${encodeURIComponent(documentId)}&limit=40`);
+    payload = await request(`/api/v1/generation-candidates?workspace_id=${encodeURIComponent(state.workspaceId)}&document_id=${encodeURIComponent(documentId)}&limit=40`);
   } catch (error) {
     showReadError(error);
     return;
@@ -4713,6 +4707,7 @@ $('#start-character-generation').addEventListener('click', async () => {
         method: 'POST',
         body: {
           ...scope,
+          workspace_id:state.workspaceId,
           profile_policy: 'complete',
           retry_count: retries,
           multi_pick: multiPick,
@@ -5115,7 +5110,7 @@ function appendCandidateCardPreview(container, character = {}) {
 }
 
 async function openCandidateEditor(candidate, onSaved) {
-  const editorStoryId=state.story?.id;
+  const editorStoryId=state.story?.document_id===candidate.document_id && (!candidate.data?.story_application_context?.story_id || candidate.data.story_application_context.story_id===state.story?.id) ? state.story?.id : undefined;
   try{candidate=await request(`/api/v1/candidates/${encodeURIComponent(candidate.id)}`);}catch(error){showToast(error.message,'error');return;}
   let dialog = $('#candidate-edit-dialog');
   if (!dialog) {
@@ -5288,6 +5283,8 @@ function showGenerationCandidateEvidence(candidate) {
   const content = $('#generation-candidate-evidence-content', dialog);
   content.replaceChildren();
   content.append(node('h3', '', data.character?.fixed?.name || data.character?.name || '未命名角色'));
+  if(candidate.document_title)content.append(node('p','muted tiny',candidate.document_title));
+  if(!candidate.kind || candidate.kind==='candidate'){
   const repairUsageLabel = data.repair_usage ? ` · 修复 ${formatUsageLabel(data.repair_usage)}` : '';
   const candidateRequestUsage=data.usage?`单次模型请求：${formatUsageLabel(data.usage,data.duration_ms)}`:data.duration_ms!=null?`单次模型请求 · ${formatDurationSeconds(data.duration_ms)}`:'单次模型请求用量：未结算';
   content.append(node('p', 'muted tiny', `${data.model || '模型未知'} · ${data.finish_reason || 'finish 未知'} · ${candidateRequestUsage}${repairUsageLabel}`));
@@ -5319,6 +5316,7 @@ function showGenerationCandidateEvidence(candidate) {
     const failures = node('ul', 'generation-citations');
     for (const item of failedBatches) failures.append(node('li', '', generationDiagnosticText(item)));
     content.append(failures);
+  }
   }
   const character = data.character || {};
   for (const [group, title] of [['fixed', '固定资料'], ['temporary', '当前状态'], ['variable', '关系、服装与记忆']]) {
@@ -5517,18 +5515,22 @@ $('#save-card-template').addEventListener('click',async()=>{
   if(!artifact)return;
   const name=await askText('保存角色模板',{value:artifact.data.fixed?.name || artifact.data.name || '新模板'});
   if(!name?.trim())return;
-  try{await request('/api/v1/character-templates',{method:'POST',body:{name:name.trim(),kind:'character',data:artifact.data}});await loadTemplates();showToast('独立角色模板已保存。');}
+  try{await request('/api/v1/character-templates',{method:'POST',body:{workspace_id:state.workspaceId,name:name.trim(),kind:'character',data:artifact.data}});await loadTemplates();showToast('独立角色模板已保存。');}
   catch(error){showToast(error.message,'error');}
 });
 async function loadTemplates(){
-  state.templates=await request('/api/v1/character-templates');
+  const workspace=state.workspaceId;
+  if(!workspace)return;
+  const rows=await request('/api/v1/character-templates?workspace_id='+encodeURIComponent(workspace));
+  if(workspace!==state.workspaceId)return;
+  state.templates=rows;
   const select=$('#template-select');select.replaceChildren(option('','选择模板'));
   for(const template of state.templates.filter((item)=>item.kind==='character'))select.append(option(template.id,`${template.name} · r${template.current_revision}`));
 }
 $('#instantiate-template').addEventListener('click',async()=>{
   const id=$('#template-select').value;
   if(!id||!state.document)return;
-  try{await request(`/api/v1/character-templates/${encodeURIComponent(id)}/instantiate`,{method:'POST',body:{document_id:state.document.id}});await loadCardLibrary();showToast('已复制为独立角色卡。');}
+  try{await request(`/api/v1/character-templates/${encodeURIComponent(id)}/instantiate`,{method:'POST',body:{workspace_id:state.workspaceId,document_id:state.document.id}});await loadCardLibrary();showToast('已复制为独立角色卡。');}
   catch(error){showToast(error.message,'error');}
 });
 function selectedTemplate() { return state.templates.find((item) => item.id === $('#template-select').value && item.kind === 'character') || null; }
@@ -5569,7 +5571,7 @@ $('#template-import-file').addEventListener('change', async (event) => {
     const payload = JSON.parse(await file.text());
     if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !payload.data || typeof payload.data !== 'object' || Array.isArray(payload.data)) throw new Error('文件必须包含模板 data JSON 对象。');
     const name = String(payload.name || file.name.replace(/\.json$/i, '')).trim();
-    await request('/api/v1/character-templates', { method: 'POST', body: { name, kind: String(payload.kind || 'character'), data: payload.data } });
+    await request('/api/v1/character-templates', { method: 'POST', body: {workspace_id:state.workspaceId, name, kind: String(payload.kind || 'character'), data: payload.data } });
     await loadTemplates(); showToast('模板已导入为独立模板。');
   } catch (error) { showToast(error.message, 'error'); }
   finally { event.target.value = ''; }
@@ -5649,6 +5651,7 @@ async function ensureStoryFullMessages(storyId) {
 }
 async function openStory(id, { persistSession = true } = {}) {
   const openGeneration=++storyOpenGeneration;
+  ++documentGeneration;
   const changed=state.story?.id!==id;
   if(changed)$('#story-record-dialog')?.close();
   state.storyMessageWindow=null;state.storyMessageAnchor=null;state.storyMessageCursor=null;state.storyMessageLoadedEarlier=false;state.storyFullMessages=null;state.storyAssistantMessages=null;state.storyTranscriptMessages=[];state.storyMessageScrollRestoreGeneration+=1;
@@ -5668,23 +5671,15 @@ async function openStory(id, { persistSession = true } = {}) {
   state.sideChapterLoaded = false;
   state.sideChapterText = '';
   const document = state.documents.find((item) => item.id === state.story.document_id);
-  if (document) state.document = document;
-  if (state.document) {
-    const pages = [];
-    let offset = 0;
-    let total = Infinity;
-    while (offset < total) {
-      const page = await request(`/api/v1/documents/${encodeURIComponent(state.document.id)}/chapters?offset=${offset}&limit=500`);
-      pages.push(...page.items);
-      total = page.total;
-      offset += page.items.length;
-      if (!page.items.length) break;
-    }
-    state.chapters = pages;
-    await loadCardLibrary();
-    renderDocuments(); renderRightPanel('characters');
+  if(document && (document.id!==state.document?.id || !state.chapters.length)){
+    await openDocument(document.id,{storyOpening:true});
+    if(openGeneration!==storyOpenGeneration)return;
   }
+  await loadCardLibrary();
+  if(openGeneration!==storyOpenGeneration)return;
+  renderDocuments();renderRightPanel('characters');
   await loadStoryCheckpoints();
+  if(openGeneration!==storyOpenGeneration)return;
   $('#library-picker-dialog').close();
   showView('story');
   await loadAuthoringReceipts();
@@ -5976,7 +5971,7 @@ function renderDecisionCards(world) {
         const name = await askText('保存规则卡模板', { value: card.name });
         if (!name?.trim()) return;
         try {
-          await request('/api/v1/character-templates', { method: 'POST', body: { name: name.trim(), kind: 'decision', data: { name: card.name, instructions: card.instructions, state: card.state } } });
+          await request('/api/v1/character-templates', { method: 'POST', body: {workspace_id:state.workspaceId, name: name.trim(), kind: 'decision', data: { name: card.name, instructions: card.instructions, state: card.state } } });
           await loadTemplates(); renderDecisionTemplateOptions(); showToast('规则卡模板已保存。');
         } catch (error) { setError($('#story-error'), error.message); }
       });
@@ -6371,7 +6366,7 @@ function renderStory(options = {}) {
   $('#story-cursor').textContent = `原文 ${current.cursor.next_offset} / ${current.cursor.active_window?.consumption_range?.end ?? '章末'}`;
   $('#story-scene').textContent = current.world.scene?.title ? `场景：${current.world.scene.title}` : '';
   $('#roleplay-scene-title').textContent = current.world.scene?.title || current.cursor.active_window?.scene_label || current.cursor.chapter_title;
-  $('#roleplay-scene-summary').textContent = current.world.scene?.summary ? `场景摘要：${current.world.scene.summary}` : '场景摘要：尚未记录';
+
   $('#roleplay-scene-goal').textContent = current.world.scene?.goal ? `当前目标：${current.world.scene.goal}` : '';
   $('#roleplay-scene-tension').textContent = current.world.scene?.tension ? `当前张力：${current.world.scene.tension}` : '';
   $('#roleplay-scene-history').textContent = `已完成场景：${(current.world.roleplaySceneHistory || []).length}`;
@@ -6381,7 +6376,7 @@ function renderStory(options = {}) {
   const progressionLabel = lastProgression ? ({ plot_trigger: '情节触发后推进', objective_time: '客观时间节点触发并推进', manual: '手动强制推进', manual_stay: '本轮手动停留', unclear: '路线不明确，原文停留' }[lastProgression.reason] || '') : '';
   const paragraphCount=activeWindow?.text?countSourceParagraphs(activeWindow.text):Number(activeWindow?.paragraph_count)||0;
   const sourceMetadata = `${sourceRange?`${activeWindow.scene_label||current.cursor.chapter_title} · 原文码点 ${sourceRange.start}–${sourceRange.end} · ${activeWindow.char_count??sourceRange.end-sourceRange.start} 字符 · 约 ${paragraphCount} 段`:'当前没有可用的原文窗口'}${progressionLabel?` · 上轮：${progressionLabel}`:''}`;
-  $('#active-source-meta').textContent = [current.cursor.chapter_title, current.world.scene?.title, current.world.scene?.summary].filter(Boolean).join(' · ');
+  $('#active-source-meta').textContent = [current.cursor.chapter_title, current.world.scene?.title].filter(Boolean).join(' · ');
   const activeSourceDialog = $('#active-source-dialog');
   if (activeSourceDialog?.open && activeSourceDialog.dataset.storyId !== String(story.id)) activeSourceDialog.close();
   else if (activeSourceDialog?.open) showActiveSourceDialog(activeWindow, sourceMetadata);
@@ -7216,7 +7211,7 @@ $('#decision-template-import-file').addEventListener('change', async (event) => 
   try {
     const payload = JSON.parse(await file.text());
     if (payload?.kind !== 'decision' || !payload.data || typeof payload.data !== 'object' || Array.isArray(payload.data)) throw new Error('文件必须包含 kind=decision 和规则卡 data 对象。');
-    await request('/api/v1/character-templates', { method: 'POST', body: { name: String(payload.name || payload.data.name || '').trim(), kind: 'decision', data: payload.data } });
+    await request('/api/v1/character-templates', { method: 'POST', body: {workspace_id:state.workspaceId, name: String(payload.name || payload.data.name || '').trim(), kind: 'decision', data: payload.data } });
     await loadTemplates(); renderDecisionTemplateOptions(); showToast('规则卡模板已导入。');
   } catch (error) { showToast(error instanceof SyntaxError ? '规则卡模板文件 JSON 格式无效。' : error.message, 'error'); }
 });
@@ -8739,6 +8734,7 @@ async function checkAutoMemoryCompression(storyId, revision = null) {
       }
     }
   } catch (error) {
+    state.autoMemoryChecks.delete(key);
     state.autoMemoryReadFailures.set(`story:${storyId}`, `后台检查暂未完成：${error.message}`);
   }
   const ids = state.autoMemoryJobIds.get(storyId) || [];
@@ -8829,7 +8825,7 @@ function renderAutoMemoryJobStatus(storyId) {
     row.append(node('strong', '', `最近后台压缩 · ${memoryAutoStatusLabel(job.status)}${scopes.length ? ` · ${scopes.join('、')}` : ''}`));
     if (job.status === 'ready') {
       const result = job.result || {};
-      row.append(node('p', 'muted tiny', `已完成并保存摘要 · 原记忆 ${result.source_chars ?? 0} 字 → 摘要 ${result.summary_chars ?? 0} 字 · ${formatJobTiming(job)}`));
+      row.append(node('p', 'muted tiny', `已压缩 · 原记忆 ${result.source_chars ?? 0} 字 → ${result.summary_chars ?? 0} 字 · ${formatJobTiming(job)}`));
     } else if (['failed', 'interrupted_unknown', 'unknown'].includes(job.status)) {
       row.append(node('p', 'notice warning', `${job.status === 'failed' ? '后台压缩失败' : '上游结果未知；尚未自动重试'}：${formatJobFailure(job, job.error?.message || '请先核对任务详情。')}`));
       const retry = createMemoryAutoRetryButton(storyId, job, row.querySelector('p'));
@@ -8867,9 +8863,11 @@ function renderWorldMemories(container){
   save.onclick=async()=>{save.disabled=true;try{
     const prior=new Map(records.map((item)=>[String(item.text??item),item]));const range=state.story.state.cursor.active_window?.consumption_range||{};
     const memories=editor.value.split('\n').map((text)=>text.trim()).filter(Boolean).map((text)=>prior.get(text)||{id:crypto.randomUUID(),text,origin:'user',known_from:{chapter_index:range.chapter_index||0,offset:range.end||0,document_revision:state.story.state.source_binding.document_revision}});
-    state.story=await request(`/api/v1/stories/${encodeURIComponent(state.story.id)}/edits`,{method:'POST',body:{base_revision:state.story.revision,target:'world',patch:{memories}}});renderStory();renderRightPanel('memories');showToast('长期记忆已保存。');
+    state.story=await request(`/api/v1/stories/${encodeURIComponent(state.story.id)}/edits`,{method:'POST',body:{base_revision:state.story.revision,target:'world',patch:{memories}}});renderStory();renderRightPanel('memories');void checkAutoMemoryCompression(state.story.id,state.story.revision);showToast('长期记忆已保存。');
   }catch(error){save.disabled=false;showToast(error.message,'error');}};
-  container.append(editor,save);
+  const history=node('details','memory-history');
+  history.append(node('summary','','查看或编辑原始世界记忆'),node('p','muted tiny','修改原始记录后会重新计算当前记忆。'),editor,save);
+  container.append(history);
 }
 
 function renderPlayerStateLine(){
@@ -8913,23 +8911,66 @@ $('#character-card-export').addEventListener('click',()=>{
 });
 
 let depotCandidatesCache = [];
-
-async function openCandidateDepot() {
-  const dialog = $('#candidate-depot-dialog');
-  if (!dialog) return;
-  dialog.showModal();
-  $('#depot-candidates-list').replaceChildren(node('p', 'muted tiny', '正在读取候选仓库…'));
-  try {
-    const docId = state.document?.id || state.story?.document_id || '';
-    const res = await request(`/api/v1/generation-candidates?limit=200${docId ? `&document_id=${encodeURIComponent(docId)}` : ''}`);
-    depotCandidatesCache = Array.isArray(res.candidates) ? res.candidates : [];
-    statusNotifications.observe(notificationScope('characters'), 'characters', depotCandidatesCache.map((item) => item.id));
-    acknowledgeNotification('characters');
-    renderCandidateDepot();
-  } catch (err) {
-    $('#depot-candidates-list').replaceChildren(node('p', 'muted tiny danger-text', `加载失败：${err.message}`));
+let depotGeneration=0;
+const chosenWorkspaceRoles=new Map();
+const depotKey=c=>c.kind+':'+c.id;
+const roleReference=c=>({kind:c.kind,id:c.id,revision:c.revision,data_hash:c.data_hash});
+function updateChosenRoles(){
+  const box=$('#chosen-workspace-roles');
+  box.replaceChildren();
+  for(const [key,item] of chosenWorkspaceRoles){
+    const remove=node('button','quiet-button compact',item.name+' ×');
+    remove.type='button';
+    remove.onclick=()=>{chosenWorkspaceRoles.delete(key);updateChosenRoles();};
+    box.append(remove);
   }
 }
+async function openCandidateDepot(event) {
+  const dialog = $('#candidate-depot-dialog');
+  const workspace=state.workspaceId;
+  if(!workspace||!dialog)return;
+  const run=++depotGeneration;
+  const kindSelect=$('#depot-collection');
+  if(!dialog.open){
+    $('#depot-search-input').value='';
+    $('#depot-filter-select').value='all';
+    kindSelect.value=event?.currentTarget?.dataset?.collection || 'candidate';
+    dialog.showModal();
+  }
+  const kind=kindSelect.value;
+  $('#depot-dialog-title').textContent=(state.workspaces.find(w=>w.id===workspace)?.name||'工作区')+' · 角色仓库';
+  $('#depot-clear-all').hidden=kind!=='candidate';
+  $('#depot-count-badge').textContent='读取中';
+  depotCandidatesCache=[];
+  $('#depot-candidates-list').replaceChildren(node('p','muted tiny','正在读取工作区角色…'));
+  const current=()=>run===depotGeneration && workspace===state.workspaceId && dialog.open;
+  try {
+    if(kind==='template'){
+      const rows=await request('/api/v1/character-templates?workspace_id='+encodeURIComponent(workspace));
+      if(!current())return;
+      depotCandidatesCache=rows.filter(t=>t.kind==='character').map(t=>({
+        kind,id:t.id,revision:t.current_revision,status:'ready',document_title:t.workspace_id?'工作区模板':'旧版通用模板',
+        template_name:t.name,data:{character:t.data.character||t.data}
+      }));
+    } else {
+      for(let offset=0;;){
+        const page=await request('/api/v1/workspaces/'+encodeURIComponent(workspace)+'/characters?kind='+kind+'&limit=80&offset='+offset);
+        if(!current())return;
+        depotCandidatesCache.push(...page.items);
+        if(!page.more||!page.items.length)break;
+        offset+=page.items.length;
+      }
+    }
+    if(kind==='candidate'){
+      statusNotifications.observe(notificationScope('characters'),'characters',depotCandidatesCache.filter(c=>c.document_id===state.document?.id).map(c=>c.id));
+      acknowledgeNotification('characters');
+    }
+    renderCandidateDepot();
+  } catch (err) {
+    if(current())$('#depot-candidates-list').replaceChildren(node('p','muted tiny danger-text','加载失败 · '+err.message));
+  }
+}
+$('#depot-collection').addEventListener('change',openCandidateDepot);
 
 function renderCandidateDepot() {
   const list = $('#depot-candidates-list');
@@ -8948,10 +8989,10 @@ function renderCandidateDepot() {
     const role = fixed.role || '';
     const desc = fixed.description || fixed.background || '';
     const textAll = `${name} ${role} ${desc} ${fixed.appearance || ''} ${fixed.body || ''}`.toLocaleLowerCase();
-    if (searchVal && !textAll.includes(searchVal)) return false;
+    if (searchVal && ![textAll,c.document_title,c.template_name].join(' ').toLocaleLowerCase().includes(searchVal)) return false;
 
     const belongsToStory = state.story?.document_id === c.document_id;
-    const match = belongsToStory ? matchStoryRosterCharacter(storyCharacters, char) : { kind: 'none' };
+    const match = matchStoryRosterCharacter(storyCharacters, char);
     const inStory = match.kind !== 'none';
     if (filterVal === 'applied' && !inStory) return false;
     if (filterVal === 'unapplied' && inStory) return false;
@@ -8960,10 +9001,10 @@ function renderCandidateDepot() {
   });
 
   const countBadge = $('#depot-count-badge');
-  if (countBadge) countBadge.textContent = `共 ${filtered.length} 位候选 (全库 ${depotCandidatesCache.length})`;
+  if (countBadge) countBadge.textContent = `共 ${filtered.length} 位角色 (工作区 ${depotCandidatesCache.length})`;
 
   if (!filtered.length) {
-    list.append(node('p', 'muted tiny span-two', '未找到匹配的候选角色。'));
+    list.append(node('p', 'muted tiny span-two', '未找到匹配的角色。'));
     return;
   }
 
@@ -8974,7 +9015,7 @@ function renderCandidateDepot() {
     const variable = char.variable || {};
     const name = fixed.name || char.name || data.logical_key || '未命名角色';
     const belongsToStory = state.story?.document_id === c.document_id;
-    const match = belongsToStory ? matchStoryRosterCharacter(storyCharacters, char) : { kind: 'none' };
+    const match = matchStoryRosterCharacter(storyCharacters, char);
     const alreadyInStory = match.kind !== 'none';
 
     const card = node('article', 'depot-candidate-card');
@@ -8997,11 +9038,32 @@ function renderCandidateDepot() {
       meta.append(node('span', '', `性格：${p}`));
     }
 
+    const source=node('p','depot-source',[c.document_title,c.template_name,c.status==='draft'?'草稿':c.status==='partial'?'待补全':''].filter(Boolean).join(' · '));
     const actions = node('div', 'depot-card-actions');
-    const previewBtn=node('button','quiet-button compact','预览完整资料');previewBtn.type='button';previewBtn.onclick=()=>showGenerationCandidateEvidence(c);
-    const editBtn=node('button','secondary-button compact','编辑候选');editBtn.type='button';editBtn.disabled=c.status==='applied';editBtn.onclick=()=>openCandidateEditor(c,(updated)=>{Object.assign(c,updated);renderCandidateDepot();});
-    actions.append(previewBtn,editBtn);
-    if (state.story && belongsToStory) {
+    const isCandidate=c.kind==='candidate';
+    const frozenStory=data.story_application_context?.story_id||data.assistant_application_intent?.story_id;
+    const sameSource=isCandidate && belongsToStory && (!frozenStory||frozenStory===state.story?.id);
+    const previewBtn=node('button','quiet-button compact','预览完整资料');
+    previewBtn.type='button';previewBtn.onclick=()=>showGenerationCandidateEvidence(c);actions.append(previewBtn);
+    if(isCandidate && c.status!=='applied'){
+      const editBtn=node('button','secondary-button compact','编辑候选');
+      editBtn.type='button';editBtn.onclick=()=>openCandidateEditor(c,updated=>{
+        Object.assign(c,updated);chosenWorkspaceRoles.delete(depotKey(c));updateChosenRoles();renderCandidateDepot();
+      });
+      actions.append(editBtn);
+    }
+    if(!state.story && c.status!=='draft' && c.status!=='partial'){
+      const key=depotKey(c);
+      const pick=node('button','secondary-button compact',chosenWorkspaceRoles.has(key)?'✓ 已选入新故事':'选入新故事');
+      pick.type='button';
+      pick.onclick=()=>{
+        if(chosenWorkspaceRoles.has(key))chosenWorkspaceRoles.delete(key);
+        else chosenWorkspaceRoles.set(key,{name,ref:roleReference(c)});
+        updateChosenRoles();renderCandidateDepot();
+      };
+      actions.append(pick);
+    }
+    if(state.story && c.status!=='draft' && c.status!=='partial'){
       if (alreadyInStory) {
         actions.append(node('span', 'tiny muted', '✓ 已在名册中'));
       } else {
@@ -9011,8 +9073,18 @@ function renderCandidateDepot() {
           const adoptingStoryId=state.story?.id;
           adoptBtn.disabled = true;
           try {
-            if (!state.story || state.story.document_id !== c.document_id) throw new Error('请先打开此作品的故事。');
-            if (c.status === 'applied' && c.data?.application?.artifact_id) {
+            if (!state.story) throw new Error('请先选择存档。');
+            if (!sameSource) {
+              const story=state.story;
+              const updated=await request('/api/v1/stories/'+encodeURIComponent(story.id)+'/workspace-characters',{
+                method:'POST',body:{base_revision:story.revision,workspace_id:state.workspaceId,role:roleReference(c)}
+              });
+              if(state.story?.id!==story.id)return;
+              state.story=updated;
+              state.selectedCharacterId=updated.state.world.characters.at(-1)?.id || '';
+              renderStory();renderRightPanel('characters');await loadStories();
+              void checkAutoMemoryCompression(updated.id,updated.revision);
+            } else if (c.status === 'applied' && c.data?.application?.artifact_id) {
               await loadCardLibrary();
               if(state.story?.id!==adoptingStoryId)return;
               if (!await addArtifactCharacterToStory(c.data.application.artifact_id, null, { present: true })) throw new Error('角色未加入，请检查当前故事名册和提示。');
@@ -9042,6 +9114,7 @@ function renderCandidateDepot() {
       if (!confirm(`确定删除候选角色“${name}”吗？`)) return;
       try {
         await request(`/api/v1/generation-candidates/${encodeURIComponent(c.id)}`, { method: 'DELETE' });
+        chosenWorkspaceRoles.delete(depotKey(c));updateChosenRoles();
         depotCandidatesCache = depotCandidatesCache.filter((item) => item.id !== c.id);
         renderCandidateDepot();
         showToast(`已删除候选“${name}”。`);
@@ -9049,9 +9122,9 @@ function renderCandidateDepot() {
         showToast(err.message, 'error');
       }
     });
-    actions.append(deleteBtn);
+    if(isCandidate)actions.append(deleteBtn);
 
-    card.append(header, desc, meta, actions);
+    card.append(header, source, desc, meta, actions);
     list.append(card);
   }
 }
@@ -9065,10 +9138,13 @@ $('#depot-clear-all')?.addEventListener('click', async () => {
   if (!confirm('确定要清空当前作品候选仓库中的所有候选吗？已加入故事名册的卡不受影响。')) return;
   try {
     const docId = state.document?.id || state.story?.document_id || '';
-    await request(`/api/v1/generation-candidates?document_id=${encodeURIComponent(docId)}`, { method: 'DELETE' });
-    depotCandidatesCache = [];
+    if(!docId || !state.workspaceId)return;
+    await request(`/api/v1/generation-candidates?workspace_id=${encodeURIComponent(state.workspaceId)}&document_id=${encodeURIComponent(docId)}`, { method: 'DELETE' });
+    for(const c of depotCandidatesCache)if(c.document_id===docId)chosenWorkspaceRoles.delete(depotKey(c));
+    updateChosenRoles();
+    depotCandidatesCache = depotCandidatesCache.filter(c=>c.document_id!==docId);
     renderCandidateDepot();
-    showToast('已清空候选仓库。');
+    showToast('已清空本书候选。');
   } catch (err) {
     showToast(err.message, 'error');
   }

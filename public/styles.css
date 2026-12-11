@@ -4666,3 +4666,29 @@ label[hidden],textarea[hidden] { display: none !important; }
   #workspace-layout[data-story-mode="roleplay"] #roleplay-tool-actions {gap:.14rem}
   #workspace-layout[data-story-mode="roleplay"] #roleplay-tool-actions button {padding-inline:.25rem}
 }
+
+.memory-usage-row {border-bottom:1px solid var(--line);padding:.55rem 0;font-size:.85rem;overflow-wrap:anywhere}
+.memory-usage-row summary,.memory-history summary {cursor:pointer;color:var(--accent)}
+.memory-usage-row p {white-space:pre-wrap;line-height:1.65}
+.memory-history {margin-block:1rem}
+.memory-history textarea {width:100%}
+
+#place-memory-dialog {max-height:90dvh;overflow-y:auto}
+#place-editor:not([hidden]) {display:grid;gap:.65rem;padding:.8rem 0}
+#place-editor .places-switch {margin:0}
+#place-editor :is(input:not([type=checkbox]),textarea) {width:100%}
+#place-editor #place-save {background:var(--accent);color:var(--surface)}
+#places-list article {flex-direction:column}
+#places-list .place-actions {display:flex;flex-wrap:wrap;gap:.35rem}
+#places-list .place-actions button {padding:.4rem .7rem}
+#places-list .place-actions [data-confirm] {color:var(--danger,#a53832)}
+
+.book-switch:not([hidden]) {display:flex;align-items:center;gap:.75rem;min-width:0;max-width:100%;padding:.45rem 0;color:var(--ink-soft);font-size:.85rem;white-space:nowrap}
+.book-switch select {width:min(27rem,100%);min-width:0;flex:1;max-width:30rem;text-overflow:ellipsis}
+
+.depot-source {margin:.25rem 0;color:var(--accent);font-size:.8rem;overflow-wrap:anywhere}
+.depot-toolbar {flex-wrap:wrap}
+.depot-toolbar select {width:auto;max-width:100%;flex:0 1 auto}
+#chosen-workspace-roles:empty{display:none}
+#chosen-workspace-roles{flex-wrap:wrap}
+@media(max-width:540px){.depot-toolbar input[type=search]{flex:1 0 100%;min-width:0}.depot-toolbar {gap:.4rem}.depot-candidates-grid{grid-template-columns:minmax(0,1fr)}}
