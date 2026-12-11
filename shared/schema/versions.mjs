@@ -1,0 +1,9 @@
+export const WEB_SCHEMA_VERSION = 10;
+export const SOURCE_NORMALIZER_VERSION = 'source_normalized_v1';
+export const LEGACY_CHUNK_OFFSET_BASIS = 'legacy_chunk_v1';
+export const BUNDLE_FORMAT = 'chuanshu-web-bundle-v1';
+export const CHARACTER_TEXT_STATE_VERSION = 2;
+export const CHARACTER_STATE_OBSERVATION_VERSION = 1;
+export const CHARACTER_GENERATION_PROMPT_VERSION = 'character_generation_v11';
+export const CHARACTER_INFERENCE_PROMPT_VERSION = 'character_field_inference_v1';
+export const ROLEPLAY_PROMPT_VERSION = 'roleplay_turn_v12';

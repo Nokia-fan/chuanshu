@@ -1,0 +1,81 @@
+/* Author button styles can override the browser's default [hidden] display rule. */
+#portrait-right-pin[hidden] {
+  display: none !important;
+}
+
+@media (min-width: 768px) and (max-width: 1100px) and (orientation: portrait) {
+  .workspace-layout[data-right-pinned="true"] {
+    display: grid !important;
+    min-width: 0;
+    grid-template-columns: minmax(0, 1fr) clamp(280px, 34vw, 380px) !important;
+    gap: 0 !important;
+  }
+
+  .workspace-layout[data-right-pinned="true"] > .main-panel {
+    grid-column: 1;
+    min-width: 0;
+    width: auto;
+    padding-inline: clamp(.5rem, 3vw, 1.5rem);
+  }
+
+  /* The dedicated story reader already suppresses the right panel; keep that view full-width. */
+  .workspace-layout[data-right-pinned="true"][data-story-pane="reader"] {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .workspace-layout[data-right-pinned="true"] > .left-panel {
+    position: absolute;
+    z-index: 30;
+    top: 0;
+    bottom: 0;
+    left: env(safe-area-inset-left, 0px);
+    width: min(82vw, 300px);
+    max-width: calc(100vw - 48px - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+    box-shadow: var(--shadow-panel);
+    transform: translateX(-102%);
+    visibility: hidden;
+    transition: transform .2s ease, visibility .2s ease;
+  }
+
+  .workspace-layout[data-right-pinned="true"][data-sidebar-open="true"] > .left-panel,
+  .workspace-layout[data-right-pinned="true"] > .left-panel.is-open {
+    z-index: 30 !important;
+    transform: translateX(0);
+    visibility: visible;
+  }
+
+  .workspace-layout[data-right-pinned="true"] > .right-panel {
+    position: static !important;
+    grid-column: 2;
+    right: auto;
+    top: auto;
+    bottom: auto;
+    width: auto !important;
+    max-width: none !important;
+    min-width: 0;
+    height: 100%;
+    visibility: visible !important;
+    transform: none !important;
+    z-index: 1 !important;
+    box-shadow: none !important;
+    transition: none;
+  }
+
+  .workspace-layout[data-right-pinned="true"]:not([data-sidebar-open="true"]) > .drawer-backdrop {
+    display: none !important;
+    pointer-events: none !important;
+    opacity: 0;
+  }
+
+  #app-shell:has(.workspace-layout[data-right-pinned="true"]) #mobile-nav {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  #app-shell:has(.workspace-layout[data-right-pinned="true"]) #mobile-context-toggle {
+    display: none !important;
+  }
+
+  #app-shell:has(.workspace-layout[data-right-pinned="true"]) #close-right-panel {
+    display: none !important;
+  }
+}

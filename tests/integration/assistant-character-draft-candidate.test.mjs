@@ -1,0 +1,55 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {startBrowserTestRuntime} from '../browser/fixtures/browser-runtime.mjs';
+import {INLINE_CHARACTER_SOURCE_TEXT,makeInlineCharacterCardAction} from '../fixtures/assistant-inline-character-card.mjs';
+
+const delay=(ms)=>new Promise(resolve=>setTimeout(resolve,ms));
+test('assistant card draft previews once, confirms into one candidate and applies separately',async(t)=>{
+  const ctx=await startBrowserTestRuntime();t.after(()=>ctx.cleanup());
+  const r=ctx.runtime,o=r.ownerId;
+  const w=await r.library.createWorkspace(o,{name:'角色候选确认验收'});
+  const d=await r.documents.importText(o,w.id,{title:'角色候选原文',text:INLINE_CHARACTER_SOURCE_TEXT});
+  let story=await r.stories.create(o,{workspace_id:w.id,document_id:d.document.id,start_chapter_index:0,characters:[]});
+  const connection=await r.connections.save(o,{name:'隔离模拟',provider:'test',base_url:'http://127.0.0.1:9/v1',chat_model:'synthetic',api_key:'test-only'});
+  await r.connections.setActive(o,connection.id);
+  let calls=0;
+  r.provider.request=async({timeoutMs})=>{assert.equal(timeoutMs,120000);calls++;return {content:JSON.stringify({reply:'角色草稿已生成，请核对后加入候选。',actions:[{...makeInlineCharacterCardAction('阿青'),type:'draft_character_card'}]}),finish_reason:'stop',model:'synthetic',usage:{input_tokens:10,output_tokens:20,total_tokens:30}};};
+  const ask=async(requestId)=>{
+    const queued=await r.queries.queueStoryAssistantMessage(o,story.id,{content:'请依据第一章原文生成阿青完整角色卡，先让我预览。',base_revision:story.revision,request_id:requestId});
+    r.queue.wake();let job;
+    for(let attempt=0;attempt<120;attempt++){job=await r.jobs.get(o,queued.job_id);if(['ready','failed'].includes(job.status))break;await delay(20);}
+    assert.equal(job.status,'ready',JSON.stringify(job.error));
+    story=await r.stories.get(o,story.id);
+    return story.state.world.messages.find(item=>item.type==='assistant_response'&&item.metadata?.assistant_turn_id===requestId);
+  };
+  let reply=await ask('draft-stale');assert.ok(reply);
+  let preview=await r.queries.previewStoryAssistantAction(o,story.id,reply.id,0,{});
+  assert.equal(preview.character.fixed.name,'阿青');
+  assert.equal((await r.generations.listCandidates(o,d.document.id)).candidates.length,0,'preview creates no candidate');
+  assert.equal((await r.cards.listArtifacts(o,d.document.id)).length,0);
+  story=await r.stories.edit(o,story.id,{base_revision:story.revision,target:'player',patch:{behavior:'保持原位'}});
+  await assert.rejects(r.queries.applyStoryAssistantAction(o,story.id,reply.id,0,{base_revision:preview.base_revision,preview_id:preview.preview_id}),error=>error.code==='archive_action_stale');
+  reply=await ask('draft-confirm');preview=await r.queries.previewStoryAssistantAction(o,story.id,reply.id,0,{});
+  const revision=story.revision;
+  const payload={base_revision:preview.base_revision,preview_id:preview.preview_id,character:{fixed:{name:'客户端篡改'}}};
+  const confirmations=await Promise.all([r.queries.applyStoryAssistantAction(o,story.id,reply.id,0,payload),r.queries.applyStoryAssistantAction(o,story.id,reply.id,0,payload)]);
+  assert.equal(confirmations[0].candidate_id,confirmations[1].candidate_id);
+  assert.equal(confirmations[0].applied,false);
+  const candidate=await r.generations.getCandidate(o,confirmations[0].candidate_id);
+  assert.deepEqual(candidate.data.character,preview.character,'confirmed card equals the normalized preview');
+  assert.equal(candidate.data.character.temporary.present,true);
+  assert.equal((await r.generations.listCandidates(o,d.document.id)).candidates.length,1);
+  assert.equal((await r.cards.listArtifacts(o,d.document.id)).length,0,'confirmation does not create a work card');
+  story=await r.stories.get(o,story.id);
+  assert.equal(story.revision,revision,'confirmation does not modify story');
+  assert.equal(story.state.world.characters.length,0);
+  assert.equal(calls,2,'preview, confirmation and replay do not call provider');
+  assert.equal((await r.queries.previewStoryAssistantAction(o,story.id,reply.id,0,{})).candidate_id,candidate.id);
+  const applied=await r.generations.applyCandidateToStory(o,candidate.id,{base_revision:0,story_id:story.id,story_base_revision:story.revision});
+  assert.ok(applied);
+  story=await r.stories.get(o,story.id);
+  assert.equal(story.state.world.characters.length,1);
+  assert.equal(story.state.world.characters[0].fixed.name,'阿青');
+  assert.equal(story.state.world.characters[0].present,true);
+  assert.equal(calls,2);
+});

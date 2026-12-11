@@ -1,0 +1,2413 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "穿书 Web API",
+    "version": "0.1.0"
+  },
+  "servers": [
+    {
+      "url": "/api/v1"
+    }
+  ],
+  "components": {
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "error",
+          "requestId"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message",
+              "retryable"
+            ],
+            "properties": {
+              "code": {
+                "type": "string"
+              },
+              "message": {
+                "type": "string"
+              },
+              "fieldPath": {
+                "type": "string"
+              },
+              "details": {
+                "type": "object",
+                "properties": {
+                  "references": {
+                    "type": "array",
+                    "items": {
+                      "type": "object",
+                      "required": ["path"],
+                      "properties": { "path": { "type": "string" }, "referrer_id": { "type": ["string", "null"] } },
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
+              "retryable": {
+                "type": "boolean"
+              }
+            }
+          },
+          "requestId": {
+            "type": "string"
+          }
+        }
+      },
+      "Receipt": {
+        "type": "object",
+        "required": [
+          "receipt_id",
+          "session_id",
+          "turn_id",
+          "status"
+        ],
+        "properties": {
+          "receipt_id": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "string"
+          },
+          "turn_id": {
+            "type": "string"
+          },
+          "status": {
+            "enum": ["queued", "committed"],
+            "description": "The serialized receipt is created as queued and replaced by a committed receipt after the story revision commits. Failure and cancellation are exposed by the outer turn status/job, not this receipt JSON."
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "revision_id": {
+            "type": "string"
+          },
+          "state_hash": {
+            "type": "string"
+          },
+          "job_id": {
+            "type": "string"
+          },
+          "request_hash": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "finish_reason": {
+            "type": ["string", "null"]
+          },
+          "usage": {
+            "oneOf": [{ "type": "object" }, { "type": "null" }]
+          },
+          "call_info": {
+            "type": "object",
+            "properties": {
+              "attempt_ids": { "type": "array", "items": { "type": "string" } }
+            }
+          },
+          "state_changes": {
+            "type": "array",
+            "items": { "type": "object" }
+          },
+          "committed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "StoryReplyMessage": {
+        "type": "object",
+        "description": "Persisted story reply. The server snapshots the speaker ID and display name when the reply is committed, so later character renames do not rewrite message history.",
+        "required": ["id", "role", "type", "character_id", "speaker_id", "display_name", "content", "turn_id", "timestamp"],
+        "properties": {
+          "id": { "type": "string" },
+          "role": { "const": "assistant" },
+          "type": { "const": "reply" },
+          "character_id": { "type": "string" },
+          "speaker_id": { "type": "string", "description": "Snapshot of the reply character ID; currently equal to character_id." },
+          "display_name": { "type": "string", "description": "Character name snapshot captured at commit time." },
+          "content": { "type": "string", "maxLength": 5000 },
+          "turn_id": { "type": "string" },
+          "timestamp": { "type": "string", "format": "date-time" }
+        }
+      },
+      "PromptTemplateItem": {
+        "type": "object",
+        "required": ["label", "variables", "default", "value", "customized"],
+        "properties": {
+          "label": { "type": "string" },
+          "variables": { "type": "array", "items": { "type": "string" } },
+          "default": { "type": "string" },
+          "value": { "type": "string" },
+          "customized": { "type": "boolean" }
+        },
+        "additionalProperties": false
+      },
+      "PromptTemplatesResponse": {
+        "type": "object",
+        "required": ["mode", "revision", "templates"],
+        "properties": {
+          "mode": { "type": "string", "enum": ["basic"] },
+          "revision": { "type": "integer", "minimum": 0 },
+          "templates": {
+            "type": "object",
+            "required": [
+              "generation_repair",
+              "archive_assistant",
+              "story",
+              "character_generation",
+              "character_generation_legacy",
+              "character_inference",
+              "character_runtime"
+            ],
+            "properties": {
+              "generation_repair": { "$ref": "#/components/schemas/PromptTemplateItem" },
+              "archive_assistant": { "$ref": "#/components/schemas/PromptTemplateItem" },
+              "story": { "$ref": "#/components/schemas/PromptTemplateItem" },
+              "character_generation": { "$ref": "#/components/schemas/PromptTemplateItem" },
+              "character_generation_legacy": { "$ref": "#/components/schemas/PromptTemplateItem" },
+              "character_inference": { "$ref": "#/components/schemas/PromptTemplateItem" },
+              "character_runtime": { "$ref": "#/components/schemas/PromptTemplateItem" }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "RequestPreviewResponse": {
+        "type": "object",
+        "required": ["endpoint", "body", "prompt_revision"],
+        "properties": {
+          "endpoint": { "type": "string" },
+          "body": { "type": "object" },
+          "prompt_revision": { "type": ["integer", "null"] },
+          "assistant_turn": {
+            "type": "object",
+            "properties": {
+              "story_id": { "type": "string" },
+              "story_revision": { "type": "integer" },
+              "branch_id": { "type": "string" },
+              "generation_epoch": { "type": "integer" }
+            }
+          },
+          "protocol_version": { "type": "string" },
+          "prompt_template_hash": { "type": "string" },
+          "local_prompt_hash": { "type": "string" },
+          "evidence_count": { "type": "integer" }
+        }
+      },
+      "WorkspaceInput": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "description": {
+            "type": "string",
+            "maxLength": 4000
+          }
+        }
+      },
+      "ImportInput": {
+        "type": "object",
+        "properties": {
+          "workspace_id": {
+            "type": "string"
+          },
+          "text": {
+            "type": "string"
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "title": {
+            "type": "string",
+            "maxLength": 240
+          }
+        },
+        "oneOf": [
+          {
+            "required": [
+              "text"
+            ]
+          },
+          {
+            "required": [
+              "url"
+            ]
+          }
+        ]
+      },
+      "TurnInput": {
+        "type": "object",
+        "required": [
+          "turn_id",
+          "action",
+          "base_revision",
+          "branch_id"
+        ],
+        "properties": {
+          "turn_id": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 10000
+          },
+          "advance": {
+            "type": "boolean"
+          },
+          "source_hint": { "type": "boolean", "description": "Favor the current source window for this turn only, independently of cursor advancement." },
+          "advance_policy": {
+            "enum": ["auto", "advance", "stay"],
+            "description": "auto asks the model to judge plot progression; objective_time events due during the turn still force advancement."
+          },
+          "base_revision": {
+            "type": "integer"
+          },
+          "branch_id": {
+            "type": "string"
+          }
+        }
+      },
+      "StoryCreateInput": {
+        "type": "object",
+        "required": ["workspace_id", "document_id"],
+        "properties": {
+          "workspace_id": { "type": "string" },
+          "document_id": { "type": "string" },
+          "start_chapter_index": { "type": "integer", "minimum": 0 },
+              "source_window_chars": { "type": "integer", "minimum": 600, "maximum": 3000, "default": 1200, "description": "Target Unicode-codepoint length for each roleplay turn; the source reader adjusts to a nearby paragraph or sentence end." },
+          "artifact_ids": { "type": "array", "maxItems": 100, "items": { "type": "string" } },
+          "characters": { "type": "array", "maxItems": 100, "items": { "type": "object" } },
+          "player": { "type": "object", "properties": { "id": { "type": "string" }, "name": { "type": "string" }, "role": { "type": "string" }, "background": { "type": "string" } } },
+          "world": {
+            "type": "object",
+            "properties": {
+              "title": { "type": "string" }, "background": { "type": "string" }, "prompt": { "type": "string" }, "assistant_prompt": { "type": "string", "maxLength": 12000, "description": "Story-local addition sent only to archive-assistant requests." },
+              "generationStrategy": { "type": "object", "properties": { "source_fidelity": { "enum": ["strict", "balanced", "branching"] }, "pacing": { "enum": ["slow", "balanced", "fast"] }, "npc_policy": { "enum": ["source_and_player", "source_only", "disabled"] }, "response_detail": { "enum": ["concise", "standard", "detailed"] }, "style": { "type": "string", "maxLength": 1600 } } },
+              "worldbook": { "type": "array", "items": { "type": "object", "description": "Source-gated rule; triggers/keywords are matched against the active source window, player action and current scene." } },
+              "skills": { "type": "array", "items": { "type": "object" } }, "decisionCards": { "type": "array", "items": { "type": "object" } },
+              "events": { "oneOf": [{ "type": "array", "items": { "type": "object" } }, { "type": "object" }] },
+              "records": { "type": "array", "items": { "type": "object" } }, "memories": { "type": "array", "items": { "type": "object" } },
+              "eventJumpState": { "type": "object" }, "eventStoryState": { "type": "object" }, "calendar": { "type": "object" },
+              "locationRegistry": { "type": "array", "items": { "type": "object" } }, "spatialLinks": { "type": "array", "items": { "type": "object" } }, "schedules": { "type": "array", "items": { "type": "object" } }
+            }
+          }
+        }
+      },
+      "StoryEditInput": {
+        "type": "object",
+        "required": ["base_revision", "target", "patch"],
+        "properties": {
+          "base_revision": { "type": "integer", "minimum": 0 },
+          "target": { "enum": ["player", "world", "character", "numeric", "add_character", "refresh_character", "remove_character", "temporary_npc", "player_binding"] },
+          "character_id": { "type": "string", "description": "Required for target=character. For target=numeric with scope=character, use patch.character_id." },
+          "patch": {
+            "type": "object",
+            "description": "Target-specific whitelisted revisioned patch; patch size is limited to 2 MiB. character requires the top-level character_id and accepts fixed, temporary, variable, location, present, sceneParticipation, story_role, developmentAdditions, confirm_legacy_clothing_conversion, extra (custom keys only; reserved chuanshu/legacy are preserved), and field_locks (path-to-boolean lock/unlock changes for supported profile fields). Manually edited profile fields are locked automatically until explicitly unlocked. player_binding uses patch.character_id (empty string unbinds); numeric uses scope=player|world|character, path and value, with patch.character_id for character scope. add_character uses artifact_id from the same source document, optional present and sceneParticipation, then pins a story-local copy. remove_character uses the top-level character_id and an empty patch; the player binding is removed with the confirmed operation, but schedule, event, location resident, and message speaker/character references block removal with paths until repaired. A world edit that removes locationRegistry entries is also rejected when a location, character, schedule, event, child, or spatial link still references the entry; path-only schedule and event references are synchronized when a stable location ID is renamed or moved, while repaired references may be included in the same world edit. temporary_npc accepts op=create|dismiss; create accepts name, role, description and optional location, while dismiss uses the top-level character_id. Character variable.memories is editable as individual items. Each variable.possibilities item has a stable id, condition, prompt and boolean enabled. Disabled prompts are excluded from roleplay requests. Edit base_revision must be a nonnegative safe integer; stale or concurrent edits return story_revision_conflict (409). Unknown keys for a selected target are rejected.",
+            "properties": {
+              "scope": { "enum": ["player", "world", "character"] },
+              "character_id": { "type": ["string", "null"], "description": "Used by numeric character scope and player_binding (null or empty string unbinds); temporary_npc dismiss uses the top-level character_id." },
+              "path": { "type": "array", "minItems": 1, "maxItems": 12, "items": { "type": "string", "minLength": 1, "maxLength": 120 } },
+              "value": {},
+              "artifact_id": { "type": "string", "maxLength": 160 },
+              "op": { "enum": ["create", "dismiss"] },
+              "name": { "type": "string" },
+              "role": { "type": "string" },
+              "description": { "type": "string", "maxLength": 1200 },
+              "background": { "type": "string" },
+              "prompt": { "type": "string" }, "assistant_prompt": { "type": "string", "maxLength": 12000 },
+              "behavior": { "type": "string" },
+              "pose": { "type": "object", "properties": { "upper": { "type": "string" }, "lower": { "type": "string" } } },
+              "time": { "type": "string", "maxLength": 120 },
+              "initialTime": { "type": "string", "maxLength": 120 },
+              "elapsed_minutes": { "type": "integer", "minimum": 0, "maximum": 1000000000 },
+              "timeNote": { "type": "string" },
+              "generationStrategy": { "type": "object" },
+              "skills": { "type": "array", "items": {} },
+              "worldbook": { "type": "array", "items": {} },
+              "calendar": { "type": "object" },
+              "locationRegistry": { "type": "array", "items": { "type": "object" } },
+              "spatialLinks": { "type": "array", "items": { "type": "object" } },
+              "schedules": { "type": "array", "items": {} },
+              "decisionCards": { "type": "array", "items": {} },
+              "events": { "oneOf": [{ "type": "array", "items": {} }, { "type": "object" }] },
+              "memoryConfig": { "type": "object" },
+              "memories": { "type": "array", "items": {} },
+              "records": { "type": "array", "items": {} },
+              "eventJumpState": { "type": "object" },
+              "eventStoryState": { "type": "object" },
+              "bypassed": { "const": true },
+              "fixed": {
+                "type": "object",
+                "description": "Story-local intrinsic profile. Fixed edits create a revision and do not change the source artifact.",
+                "properties": {
+                  "name": { "type": "string", "pattern": "\\S" }, "gender": { "type": "string" },
+                  "role": { "type": "string" }, "description": { "type": "string" },
+                  "background": { "type": "string" }, "firstMessage": { "type": "string" },
+                  "age": { "type": "string" }, "mbti": { "type": "string" },
+                  "personalityKeywords": { "type": "array", "items": { "type": "string" } },
+                  "identityKeywords": { "type": "array", "items": { "type": "string" } },
+                  "hairColor": { "type": "string" }, "appearance": { "type": "string" },
+                  "body": { "type": "string" }
+                },
+                "additionalProperties": false
+              },
+              "temporary": {
+                "type": "object",
+                "description": "Story-local current behavior, expression, psychology, pose, holding item, effects, or schedule exceptions.",
+                "properties": {
+                  "behavior": { "type": "string" }, "expression": { "type": "string" }, "expressionKey": { "type": "string" },
+                  "psychology": { "type": "string" }, "pose": { "type": "object", "properties": { "upper": { "type": "string" }, "lower": { "type": "string" } } },
+                  "holdingItem": { "type": "string" }, "effects": { "type": "array", "items": { "type": "object" } },
+                  "scheduleExceptions": { "type": "array", "items": { "type": "object" } }
+                },
+                "additionalProperties": false
+              },
+              "variable": {
+                "type": "object",
+                "description": "Story-local mutable profile. Clothing is a partial eight-layer text patch. Memories are edited through this array; durable development entries are append-only through developmentAdditions.",
+                "properties": {
+                  "hairStyle": { "type": "string" },
+                  "clothing": {
+                    "type": "object",
+                    "description": "Partial patch; omitted layers stay unchanged and null clears the specified layer. A legacy prose value requires explicit confirmation before conversion.",
+                    "properties": {
+                      "underwear": { "type": ["string", "null"], "maxLength": 400 }, "underpants": { "type": ["string", "null"], "maxLength": 400 },
+                      "top": { "type": ["string", "null"], "maxLength": 400 }, "bottom": { "type": ["string", "null"], "maxLength": 400 },
+                      "outerwear": { "type": ["string", "null"], "maxLength": 400 }, "socks": { "type": ["string", "null"], "maxLength": 400 },
+                      "shoes": { "type": ["string", "null"], "maxLength": 400 }, "other": { "type": ["string", "null"], "maxLength": 400 }
+                    },
+                    "additionalProperties": false
+                  },
+                  "attitude": { "type": "string" }, "relationship": { "type": "object" }, "intimacy": { "type": "object" },
+                  "socialIdentity": { "type": "string" }, "residentLocation": {}, "effects": { "type": "array", "items": { "type": "object" } },
+                  "memories": { "type": "array", "items": {} }, "sceneActivity": { "type": "string" }
+                },
+                "additionalProperties": false
+              },
+              "present": { "type": "boolean" },
+              "location": { "oneOf": [{ "type": "string" }, { "type": "array", "items": { "type": "string" } }, { "type": "object" }] },
+              "sceneParticipation": {
+                "oneOf": [
+                  { "type": "object", "required": ["mode"], "properties": { "mode": { "enum": ["local", "none"] } }, "not": { "required": ["remote"] } },
+                  { "type": "object", "required": ["mode", "remote"], "properties": { "mode": { "const": "remote" }, "remote": { "type": "object", "required": ["kind", "origin", "reference_id", "established_revision"], "properties": { "kind": { "enum": ["call", "message", "other"] }, "origin": { "enum": ["user", "event"] }, "reference_id": { "type": "string", "pattern": "\\S" }, "established_revision": { "type": "string", "pattern": "\\S" } } } } }
+                ],
+                "description": "local participates in the current scene; none stops participation while retaining location. remote requires an established user/event source. Character edits validate this source; add_character stores the supplied value as part of the copied card."
+              },
+              "story_role": { "enum": ["main", "supporting"] },
+              "developmentAdditions": { "type": "array", "maxItems": 20, "items": { "type": "object", "required": ["kind", "summary"], "properties": { "kind": { "enum": ["relationship", "identity", "goal", "capability", "outlook"] }, "summary": { "type": "string", "pattern": "\\S", "maxLength": 500 } } } },
+              "confirm_legacy_clothing_conversion": { "type": "boolean" },
+              "extra": { "type": "object", "description": "User custom fields, at most 64KiB; chuanshu and legacy are reserved and preserved." },
+              "field_locks": { "type": "object", "maxProperties": 100, "additionalProperties": { "type": "boolean" }, "description": "Map of supported character profile paths to true (lock current value) or false (unlock)." }
+            }
+          }
+        },
+        "allOf": [
+          { "if": { "properties": { "target": { "const": "player" } }, "required": ["target"] }, "then": { "properties": { "patch": { "properties": { "name": {}, "role": {}, "background": {}, "behavior": {}, "pose": {}, "location": {} }, "additionalProperties": false } } } },
+          { "if": { "properties": { "target": { "const": "world" } }, "required": ["target"] }, "then": { "properties": { "patch": { "properties": { "background": {}, "prompt": {}, "assistant_prompt": {}, "generationStrategy": {}, "skills": {}, "worldbook": {}, "calendar": {}, "locationRegistry": {}, "spatialLinks": {}, "schedules": {}, "decisionCards": {}, "events": {}, "memoryConfig": {}, "memories": {}, "records": {}, "eventJumpState": {}, "eventStoryState": {}, "location": {}, "time": {}, "initialTime": {}, "elapsed_minutes": {}, "timeNote": {} }, "additionalProperties": false } } } },
+          { "if": { "properties": { "target": { "const": "character" } }, "required": ["target"] }, "then": { "required": ["character_id"], "properties": { "patch": { "properties": { "fixed": {}, "temporary": {}, "variable": {}, "location": {}, "present": {}, "sceneParticipation": {}, "story_role": {}, "developmentAdditions": {}, "confirm_legacy_clothing_conversion": {}, "extra": {}, "field_locks": {} }, "additionalProperties": false } } } },
+          { "if": { "properties": { "target": { "const": "numeric" } }, "required": ["target"] }, "then": { "properties": { "patch": { "required": ["scope", "path", "value"], "properties": { "scope": {}, "character_id": {}, "path": {}, "value": { "type": "number", "minimum": -1000000000000, "maximum": 1000000000000 } }, "additionalProperties": false, "allOf": [{ "if": { "properties": { "scope": { "const": "character" } }, "required": ["scope"] }, "then": { "required": ["character_id"], "properties": { "character_id": { "type": "string", "pattern": "\\S" } } } }] } } } },
+          { "if": { "properties": { "target": { "const": "add_character" } }, "required": ["target"] }, "then": { "properties": { "patch": { "required": ["artifact_id"], "properties": { "artifact_id": {}, "present": {}, "sceneParticipation": {} }, "additionalProperties": false } } } },
+          { "if": { "properties": { "target": { "const": "player_binding" } }, "required": ["target"] }, "then": { "properties": { "patch": { "required": ["character_id"], "properties": { "character_id": {} }, "additionalProperties": false } } } },
+          { "if": { "properties": { "target": { "const": "temporary_npc" } }, "required": ["target"] }, "then": { "properties": { "patch": { "required": ["op"], "properties": { "op": { "enum": ["create", "dismiss"] } } } } } },
+          { "if": { "properties": { "target": { "const": "temporary_npc" }, "patch": { "properties": { "op": { "const": "create" } }, "required": ["op"] } }, "required": ["target", "patch"] }, "then": { "properties": { "patch": { "required": ["name", "role"], "properties": { "op": {}, "name": { "type": "string", "pattern": "\\S", "maxLength": 120 }, "role": { "type": "string", "pattern": "\\S", "maxLength": 160 }, "description": {}, "location": {} }, "additionalProperties": false } } } },
+          { "if": { "properties": { "target": { "const": "temporary_npc" }, "patch": { "properties": { "op": { "const": "dismiss" } }, "required": ["op"] } }, "required": ["target", "patch"] }, "then": { "required": ["character_id"], "properties": { "patch": { "properties": { "op": {} }, "additionalProperties": false } } } }
+        ]
+      },
+      "StoryTurnOutput": {
+        "type": "object",
+        "description": "Provider JSON validated by the story transaction before any world or source cursor is committed. sourceProgression is part of the prompt contract but may be omitted; server policy then resolves advancement from the requested advance policy and due objective-time events.",
+        "required": ["narrative", "elapsedMinutes", "player", "characterChanges", "replies", "spatialChanges"],
+        "properties": {
+          "narrative": { "type": "string", "pattern": "\\S", "maxLength": 30000 },
+          "elapsedMinutes": { "type": "number", "minimum": 0, "maximum": 1440 },
+          "sourceProgression": {
+            "type": "object",
+            "description": "Model recommendation; advancement is resolved by server policy, and submitted event_ids do not override that resolution.",
+            "required": ["advance_cursor", "reason", "event_ids"],
+            "properties": {
+              "advance_cursor": { "type": "boolean" },
+              "reason": { "enum": ["plot_trigger", "side_action", "unclear", "objective_time"] },
+              "event_ids": { "type": "array", "items": { "type": "string" } }
+            }
+          },
+          "sceneProgression": {
+            "type": "object",
+            "description": "Optional. The service defaults a missing sceneProgression or action to continue.",
+            "properties": {
+              "action": { "enum": ["continue", "transition", "complete"] },
+              "title": { "type": "string", "maxLength": 160 },
+              "summary": { "type": "string", "maxLength": 1200 },
+              "goal": { "type": "string", "maxLength": 500 },
+              "tension": { "type": "string", "maxLength": 500 }
+            }
+          },
+          "player": {
+            "type": "object",
+            "required": ["behavior", "pose"],
+            "properties": {
+              "behavior": { "type": "string", "maxLength": 500 },
+              "pose": { "type": "object", "required": ["upper", "lower"], "properties": { "upper": { "type": "string", "maxLength": 400 }, "lower": { "type": "string", "maxLength": 400 } } }
+            }
+          },
+          "world": { "type": "object", "properties": { "location": { "type": "object" }, "timeNote": { "type": "string", "maxLength": 300 } } },
+          "npcChanges": {
+            "type": "array", "maxItems": 8,
+            "description": "Creates require an unused npc_* alias, unique name, role, description, and policy-appropriate exact source/action evidence. Dismissals may reference only a currently visible active temporary NPC.",
+            "items": {
+              "type": "object", "required": ["op"],
+              "properties": {
+                "op": { "enum": ["create", "dismiss"] }, "alias": { "type": "string", "pattern": "^npc_[a-zA-Z0-9_-]{1,48}$" },
+                "id": { "type": "string" }, "name": { "type": "string", "pattern": "\\S", "maxLength": 120 },
+                "role": { "type": "string", "pattern": "\\S", "maxLength": 160 }, "description": { "type": "string", "maxLength": 1200 },
+                "location": { "type": "object" },
+                "evidence": { "type": "object", "properties": { "source_quote": { "type": "string" }, "action_quote": { "type": "string" } } }
+              },
+              "allOf": [
+                { "if": { "properties": { "op": { "const": "create" } }, "required": ["op"] }, "then": { "required": ["alias", "name", "role"] } },
+                { "if": { "properties": { "op": { "const": "dismiss" } }, "required": ["op"] }, "then": { "required": ["id"] } }
+              ]
+            }
+          },
+          "characterChanges": {
+            "type": "array",
+            "description": "Only currently allowed characters may be updated. fixed is rejected; profile is a compatibility alias for temporary. Every field in profile/temporary/variable patches requires one matching field_provenance item; relationshipDelta, memoryAdditions, and developmentAdditions use their own append/delta validation.",
+            "items": {
+              "type": "object", "required": ["id"],
+              "properties": {
+                "id": { "type": "string" },
+                "profile": { "type": "object", "description": "Compatibility alias for temporary; accepted fields match temporary.", "properties": { "behavior": { "type": "string" }, "expression": { "type": "string" }, "expressionKey": { "type": "string" }, "psychology": { "type": "string" }, "pose": { "type": "object", "properties": { "upper": { "type": "string" }, "lower": { "type": "string" } }, "additionalProperties": false }, "holdingItem": { "type": "string" }, "effects": { "type": "array", "items": { "type": "object" } }, "scheduleExceptions": { "type": "array", "items": { "type": "object" } } }, "additionalProperties": false },
+                "temporary": { "type": "object", "properties": {
+                  "behavior": { "type": "string" }, "expression": { "type": "string" }, "expressionKey": { "type": "string" },
+                  "psychology": { "type": "string" }, "pose": { "type": "object", "properties": { "upper": { "type": "string" }, "lower": { "type": "string" } }, "additionalProperties": false },
+                  "holdingItem": { "type": "string" }, "effects": { "type": "array", "items": { "type": "object" } },
+                  "scheduleExceptions": { "type": "array", "items": { "type": "object" } }
+                }, "additionalProperties": false },
+                "variable": { "type": "object", "properties": {
+                  "hairStyle": { "type": "string" },
+                  "clothing": { "type": "object", "description": "Partial text patch with exactly the supported eight layers; each supplied layer requires its own field_provenance entry.", "properties": {
+                    "underwear": { "type": ["string", "null"], "maxLength": 400 }, "underpants": { "type": ["string", "null"], "maxLength": 400 },
+                    "top": { "type": ["string", "null"], "maxLength": 400 }, "bottom": { "type": ["string", "null"], "maxLength": 400 },
+                    "outerwear": { "type": ["string", "null"], "maxLength": 400 }, "socks": { "type": ["string", "null"], "maxLength": 400 },
+                    "shoes": { "type": ["string", "null"], "maxLength": 400 }, "other": { "type": ["string", "null"], "maxLength": 400 }
+                  }, "additionalProperties": false },
+                  "attitude": { "type": "string" }, "relationship": { "type": "object" }, "intimacy": { "type": "object" },
+                  "socialIdentity": { "type": "string" }, "residentLocation": {}, "effects": { "type": "array", "items": { "type": "object" } },
+                  "sceneActivity": { "type": "string" }
+                }, "additionalProperties": false },
+                "relationshipDelta": { "type": "object", "properties": { "affection": { "type": "number", "minimum": -5, "maximum": 5 }, "trust": { "type": "number", "minimum": -5, "maximum": 5 }, "familiarity": { "type": "number", "minimum": -5, "maximum": 5 } }, "description": "Applied as a relationship delta; it cannot be combined with variable.relationship in the same change." },
+                "memoryAdditions": { "type": "array", "maxItems": 4, "description": "The service accepts strings and compatibility objects with a text field; each resulting memory must be non-empty and at most 240 Unicode code points.", "items": { "oneOf": [{ "type": "string", "pattern": "\\S", "maxLength": 240 }, { "type": "object", "required": ["text"], "properties": { "text": { "type": "string", "pattern": "\\S", "maxLength": 240 } } }] } },
+                "developmentAdditions": { "type": "array", "maxItems": 2, "items": { "type": "object", "required": ["kind", "summary"], "properties": { "kind": { "enum": ["relationship", "identity", "goal", "capability", "outlook"] }, "summary": { "type": "string", "pattern": "\\S", "maxLength": 500 } } } },
+                "field_provenance": {
+                  "type": "array", "maxItems": 80,
+                  "description": "One record is required for each changed temporary/variable field, each pose leaf, and each changed clothing layer; records must match a changed path exactly. Every record must cite an exact current-source quote, exact player-action quote, or currently visible event. inferred is limited to temporary.expression, temporary.pose.upper/lower, variable.hairStyle, and the eight variable.clothing layers; it also requires a non-empty rationale. Quotes and event IDs are checked against this turn's visible context.",
+                  "items": {
+                    "type": "object", "required": ["path"],
+                    "properties": {
+                      "path": { "enum": ["temporary.behavior", "temporary.expression", "temporary.expressionKey", "temporary.psychology", "temporary.pose.upper", "temporary.pose.lower", "temporary.holdingItem", "temporary.effects", "temporary.scheduleExceptions", "variable.hairStyle", "variable.clothing.underwear", "variable.clothing.underpants", "variable.clothing.top", "variable.clothing.bottom", "variable.clothing.outerwear", "variable.clothing.socks", "variable.clothing.shoes", "variable.clothing.other", "variable.attitude", "variable.relationship", "variable.intimacy", "variable.socialIdentity", "variable.residentLocation", "variable.effects", "variable.sceneActivity"] },
+                      "certainty": { "enum": ["explicit", "inferred"] }, "rationale": { "type": "string", "maxLength": 2000 },
+                      "source_quote": { "type": "string" }, "action_quote": { "type": "string" }, "event_id": { "type": "string" }
+                    },
+                    "anyOf": [
+                      { "required": ["source_quote"], "properties": { "source_quote": { "type": "string", "minLength": 1 } } },
+                      { "required": ["action_quote"], "properties": { "action_quote": { "type": "string", "minLength": 1 } } },
+                      { "required": ["event_id"], "properties": { "event_id": { "type": "string", "minLength": 1 } } }
+                    ],
+                    "allOf": [{ "if": { "properties": { "certainty": { "const": "inferred" } }, "required": ["certainty"] }, "then": { "required": ["rationale"], "properties": { "path": { "enum": ["temporary.expression", "temporary.pose.upper", "temporary.pose.lower", "variable.hairStyle", "variable.clothing.underwear", "variable.clothing.underpants", "variable.clothing.top", "variable.clothing.bottom", "variable.clothing.outerwear", "variable.clothing.socks", "variable.clothing.shoes", "variable.clothing.other"] }, "rationale": { "type": "string", "pattern": "\\S", "maxLength": 2000 } } } }]
+                  }
+                }
+              }
+            }
+          },
+          "replies": {
+            "type": "array",
+            "description": "Provider reply entries contain only character id and text. At commit the server persists each as a StoryReplyMessage and snapshots speaker_id and display_name from the resolved character.",
+            "items": { "type": "object", "required": ["id", "text"], "properties": { "id": { "type": "string" }, "text": { "type": "string", "maxLength": 5000 } } }
+          },
+          "spatialChanges": {
+            "type": "array", "maxItems": 100,
+            "description": "Only current participating non-player characters may appear; each such character must appear exactly once, with no duplicate IDs. stay retains position and participation; move requires a known structured location; remote requires an already established remote source; none stops participation and retains location.",
+            "items": {
+              "type": "object", "required": ["character_id", "action"],
+              "properties": { "character_id": { "type": "string" }, "action": { "enum": ["stay", "move", "remote", "none"] }, "location": { "type": "object" } },
+              "allOf": [{ "if": { "properties": { "action": { "const": "move" } }, "required": ["action"] }, "then": { "required": ["location"] } }]
+            }
+          },
+          "eventChanges": { "type": "array", "items": { "type": "object", "required": ["id"], "properties": { "id": { "type": "string" }, "status": { "enum": ["pending", "locked", "available", "active", "occurred", "deviated", "skipped", "completed", "failed"] }, "progress": { "type": "number", "minimum": 0, "maximum": 1 }, "note": { "type": "string", "maxLength": 500 } } } }
+        }
+      },
+      "SourceScopeInput": {
+        "type": "object",
+        "required": [
+          "document_id"
+        ],
+        "properties": {
+          "document_id": {
+            "type": "string"
+          },
+          "document_revision": {
+            "type": "string"
+          },
+          "mode": {
+            "enum": [
+              "chapter",
+              "keyword",
+              "combined"
+            ]
+          },
+          "selected_chapter_indices": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "keyword_spec": {
+            "type": "object",
+            "properties": {
+              "terms": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "patterns": {
+                "type": "array",
+                "description": "Regular expressions, one per item; may be combined with selected_chapter_indices.",
+                "items": {
+                  "type": "string",
+                  "maxLength": 256
+                }
+              },
+              "left_chars": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 20000
+              },
+              "right_chars": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 20000
+              },
+              "align_mode": {
+                "type": "string"
+              }
+            }
+          },
+          "input_budget": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 1000000
+          }
+        }
+      },
+      "GenerationInput": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SourceScopeInput"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "connection_id": {
+                "type": "string"
+              },
+              "request_id": {
+                "type": "string",
+                "maxLength": 200
+              },
+              "candidate_limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20
+              },
+              "max_tokens": {
+                "type": "integer",
+                "minimum": 128,
+                "maximum": 32768,
+                "description": "Complete profile generations support up to 32768 output tokens; sparse legacy jobs retain their smaller default."
+              },
+              "temperature": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 2
+              },
+              "target_names": {
+                "type": "array",
+                "maxItems": 20,
+                "items": { "type": "string", "maxLength": 120 },
+                "description": "Optional exact names for a per-character card candidate; the server rejects unrelated candidates."
+              },
+              "profile_policy": {
+                "type": "string",
+                "enum": ["complete", "refresh_existing", "legacy_read"],
+                "default": "complete",
+                "description": "New profile generation defaults to complete; refresh_existing preserves explicit empty values on an existing profile."
+              },
+              "story_id": {
+                "type": "string",
+                "description": "Optional target story for automatic roster application."
+              },
+              "replace_existing": {
+                "type": "boolean",
+                "description": "When true, preserve the existing stable character ID while replacing supported generated fields."
+              }
+            }
+          }
+        ]
+      },
+      "RevisionInput": {
+        "type": "object",
+        "required": [
+          "base_revision"
+        ],
+        "properties": {
+          "base_revision": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "CandidateApplyInput": {
+        "type": "object",
+        "required": ["base_revision"],
+        "properties": {
+          "base_revision": { "type": "integer", "minimum": 0, "description": "Current artifact revision, or zero when no matching artifact exists." },
+          "artifact_base_revision": { "type": "integer", "minimum": 0, "description": "Explicit artifact revision for atomic story application; takes precedence over base_revision." },
+          "replace_existing": { "type": "boolean" },
+          "story_id": { "type": "string", "minLength": 1 },
+          "story_base_revision": { "type": "integer", "minimum": 0 },
+          "allow_story_rebase": { "type": "boolean", "description": "Set only after the user confirms applying a stale candidate to the refreshed current story; target field locks and frozen artifact alias revision are still checked." },
+          "target_character_id": { "type": "string", "minLength": 1 },
+          "present": { "type": "boolean" },
+          "scene_participation_mode": { "enum": ["local", "none"] }
+        },
+        "allOf": [{ "if": { "required": ["story_id"] }, "then": { "required": ["story_base_revision"] } }],
+        "additionalProperties": false,
+        "description": "Without story_id, applies an immutable artifact revision. With story_id, atomically applies the artifact and a CAS-protected story revision."
+      },
+      "StoryDeleteInput": {
+        "type": "object", "required": ["request_id"],
+        "properties": { "request_id": { "type": "string", "minLength": 1, "maxLength": 200 }, "base_revision": { "type": "integer", "minimum": 0 } },
+        "additionalProperties": false
+      },
+      "StoryRestoreInput": {
+        "type": "object", "required": ["request_id", "base_revision"],
+        "properties": { "request_id": { "type": "string", "minLength": 1, "maxLength": 200 }, "base_revision": { "type": "integer", "minimum": 0 } },
+        "additionalProperties": false
+      },
+      "StoryAuthoringCommandInput": {
+        "type": "object",
+        "required": ["request_id", "base_revision", "commands"],
+        "properties": {
+          "request_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "base_revision": { "type": "integer", "minimum": 0 },
+          "dry_run": { "type": "boolean" },
+          "commands": {
+            "type": "array", "minItems": 1, "maxItems": 100,
+            "items": {
+              "type": "object", "required": ["id", "op", "entity_type", "entity_id"],
+              "properties": {
+                "id": { "type": "string", "minLength": 1, "maxLength": 100 },
+                "op": { "enum": ["create", "update", "delete", "enable"] },
+                "entity_type": { "enum": ["decision_card", "worldbook", "skill", "event", "record", "memory", "schedule", "message", "world_profile", "player_profile", "location"] },
+                "entity_id": { "type": "string", "minLength": 1, "maxLength": 100 },
+                "patch": { "type": "object" }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false,
+        "description": "Versioned story authoring batch for decision cards, worldbook, skills, events, records, memories, schedules, messages, world/player profiles, and location registry entries. Location lockedFields is a list of at most 20 exact, single-level field names from parentId, name, aliases, rawPath, path, sceneId, description, openHours, residentCharacterIds, dynamicStatus, kind, detailStatus, source, revision, and legacyText; dotted/nested paths, id, and lockedFields itself are not lockable. A locked value cannot change through update, delete, or indirect hierarchy changes (including a parent's rename changing a descendant path); unlock a field in a separate update before changing it. Create may seed valid locks. Server-generated undo restore replays the exact prior snapshot under revision compare-and-swap. A committed batch creates one story revision and durable receipt with before/after values when within the receipt size limit. Assistant proposals can apply only one unambiguous ordinary create/update/enable command; batch, delete, event, and world/player profile proposals remain preview-only."
+      },
+      "StoryAuthoringReceipt": {
+        "type": "object",
+        "required": ["story_id", "request_id", "command_ids", "revision_id", "status", "undoable", "changes"],
+        "properties": {
+          "story_id": { "type": "string" },
+          "request_id": { "type": "string" },
+          "request_hash": { "type": "string" },
+          "command_ids": { "type": "array", "items": { "type": "string" } },
+          "revision_id": { "type": "string" },
+          "created_at": { "type": "string", "format": "date-time" },
+          "status": { "enum": ["applied", "undone"] },
+          "undoable": { "type": "boolean" },
+          "undo_reason": { "type": "string" },
+          "changes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["entity_type", "entity_id", "before", "after"],
+              "properties": {
+                "command_id": { "type": "string" },
+                "entity_type": { "type": "string" },
+                "entity_id": { "type": "string" },
+                "before": { "type": ["object", "array", "string", "number", "boolean", "null"] },
+                "after": { "type": ["object", "array", "string", "number", "boolean", "null"] }
+              },
+              "additionalProperties": false
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "TemplateLifecycleInput": {
+        "type": "object", "required": ["request_id", "base_metadata_revision"],
+        "properties": { "request_id": { "type": "string", "minLength": 1, "maxLength": 200 }, "base_metadata_revision": { "type": "integer", "minimum": 1 } },
+        "additionalProperties": false
+      },
+      "ArtifactAliasLifecycleInput": {
+        "type": "object", "required": ["request_id", "base_metadata_revision"],
+        "properties": { "request_id": { "type": "string", "minLength": 1, "maxLength": 200 }, "base_metadata_revision": { "type": "integer", "minimum": 1 } },
+        "additionalProperties": false
+      },
+      "DecisionCard": {
+        "type": "object",
+        "required": ["id", "name", "instructions", "state", "enabled"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 100 },
+          "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+          "instructions": { "type": "string", "minLength": 1, "maxLength": 12000 },
+          "state": { "type": "object" },
+          "enabled": { "type": "boolean" }
+        },
+        "additionalProperties": true,
+        "description": "Canonical enabled archive rule card. Length limits use Unicode code points."
+      },
+      "DecisionTemplate": {
+        "type": "object",
+        "required": ["name", "instructions", "state"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+          "instructions": { "type": "string", "minLength": 1, "maxLength": 12000 },
+          "state": { "type": "object" },
+          "extra": { "type": "object", "description": "Optional namespaced extension data copied into the instantiated archive rule card." }
+        },
+        "additionalProperties": false,
+        "description": "Decision template payload; string limits use Unicode code points."
+      },
+      "TemplateInput": {
+        "type": "object",
+        "required": ["name", "kind", "data"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+          "kind": { "enum": ["character", "decision"] },
+          "data": { "oneOf": [{ "$ref": "#/components/schemas/DecisionTemplate" }, { "type": "object", "description": "Character card payload." }] },
+          "base_revision": { "type": "integer", "minimum": 0 }
+        },
+        "additionalProperties": false
+      },
+      "CharacterTemplateInstantiateInput": {
+        "type": "object", "required": ["document_id"],
+        "properties": { "document_id": { "type": "string", "minLength": 1 } },
+        "additionalProperties": false
+      },
+      "DecisionTemplateInstantiateInput": {
+        "type": "object", "required": ["story_id", "base_revision", "request_id"],
+        "properties": {
+          "story_id": { "type": "string", "minLength": 1 },
+          "base_revision": { "type": "integer", "minimum": 0 },
+          "request_id": { "type": "string", "minLength": 1, "maxLength": 200 }
+        },
+        "additionalProperties": false
+      },
+      "CharacterInferenceInput": {
+        "type": "object",
+        "required": ["character_id", "field", "base_revision"],
+        "properties": {
+          "character_id": { "type": "string", "minLength": 1 },
+          "field": {
+            "type": "string",
+            "enum": [
+              "fixed.age", "fixed.hairColor", "fixed.appearance", "fixed.body",
+              "temporary.expression", "temporary.pose.upper", "temporary.pose.lower",
+              "variable.hairStyle", "variable.clothing.underwear", "variable.clothing.underpants",
+              "variable.clothing.top", "variable.clothing.bottom", "variable.clothing.outerwear",
+              "variable.clothing.socks", "variable.clothing.shoes", "variable.clothing.other"
+            ]
+          },
+          "base_revision": { "type": "integer", "minimum": 0 },
+          "connection_id": { "type": "string" },
+          "request_id": { "type": "string", "maxLength": 200 }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Liveness and storage readiness"
+          }
+        }
+      }
+    },
+    "/capabilities": {
+      "get": {
+        "operationId": "capabilities",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Local mode and runtime feature flags; no login or setup required"
+          }
+        }
+      }
+    },
+    "/workspaces": {
+      "get": {
+        "operationId": "listWorkspaces",
+        "responses": {
+          "200": {
+            "description": "Workspace list"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createWorkspace",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WorkspaceInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Workspace created"
+          }
+        }
+      }
+    },
+    "/workspaces/{id}": {
+      "get": {
+        "operationId": "getWorkspace",
+        "responses": {
+          "200": {
+            "description": "Workspace"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "updateWorkspace",
+        "responses": {
+          "200": {
+            "description": "Workspace updated"
+          },
+          "409": {
+            "description": "Revision conflict, character removal blocked by remaining references, or location deletion blocked by remaining location references"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteWorkspace",
+        "responses": {
+          "200": {
+            "description": "Deletion impact and result"
+          },
+          "409": {
+            "description": "Active references"
+          }
+        }
+      }
+    },
+    "/workspaces/{id}/documents": {
+      "get": {
+        "operationId": "listWorkspaceDocuments",
+        "responses": {
+          "200": {
+            "description": "Document list"
+          }
+        }
+      },
+      "post": {
+        "operationId": "attachDocument",
+        "responses": {
+          "201": {
+            "description": "Document attached"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "detachDocument",
+        "responses": {
+          "204": {
+            "description": "Reference removed"
+          }
+        }
+      }
+    },
+    "/documents/imports": {
+      "post": {
+        "operationId": "importDocument",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ImportInput"
+              }
+            },
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Document imported"
+          },
+          "202": {
+            "description": "Import task accepted"
+          },
+          "413": {
+            "description": "Import too large"
+          }
+        }
+      }
+    },
+    "/documents": {
+      "get": {
+        "operationId": "listDocuments",
+        "responses": {
+          "200": {
+            "description": "Document catalog"
+          }
+        }
+      }
+    },
+    "/documents/{id}": {
+      "get": {
+        "operationId": "getDocument",
+        "responses": {
+          "200": {
+            "description": "Document metadata"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "renameDocument",
+        "responses": {
+          "200": {
+            "description": "Document renamed"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteDocument",
+        "responses": {
+          "200": {
+            "description": "Dependency check and deletion result"
+          },
+          "409": {
+            "description": "Pinned by history"
+          }
+        }
+      }
+    },
+    "/documents/{id}/chapters": {
+      "get": {
+        "operationId": "listChapters",
+        "responses": {
+          "200": {
+            "description": "Paged chapter catalog"
+          }
+        }
+      }
+    },
+    "/chapters/{id}/text": {
+      "get": {
+        "operationId": "getChapterText",
+        "responses": {
+          "200": {
+            "description": "One chapter text segment"
+          },
+          "416": {
+            "description": "Invalid codepoint range"
+          }
+        }
+      }
+    },
+    "/reader-progress": {
+      "get": {
+        "operationId": "getReaderProgress",
+        "responses": {
+          "200": {
+            "description": "Per-device reading locations"
+          }
+        }
+      },
+      "put": {
+        "operationId": "saveReaderProgress",
+        "responses": {
+          "200": {
+            "description": "Progress saved"
+          }
+        }
+      }
+    },
+    "/bookmarks": {
+      "get": {
+        "operationId": "listBookmarks",
+        "responses": {
+          "200": {
+            "description": "Bookmarks"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createBookmark",
+        "responses": {
+          "201": {
+            "description": "Bookmark saved"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteBookmark",
+        "responses": {
+          "204": {
+            "description": "Bookmark removed"
+          }
+        }
+      }
+    },
+    "/source-scopes/preview": {
+      "post": {
+        "operationId": "previewSourceScope",
+        "responses": {
+          "200": {
+            "description": "Pure range, hit, coverage and budget preview"
+          },
+          "422": {
+            "description": "No eligible source range"
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SourceScopeInput"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/stories": {
+      "get": {
+        "operationId": "listStories",
+        "responses": {
+          "200": {
+            "description": "Stories"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createStory",
+        "responses": {
+          "201": {
+            "description": "Story created; selecting any draft template artifact returns artifact_profile_incomplete without creating a story"
+          },
+          "422": {
+            "description": "A selected template artifact is still an incomplete draft"
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/StoryCreateInput" }
+            }
+          }
+        }
+      }
+    },
+    "/stories/trash": {
+      "get": {
+        "operationId": "listStoryTrash",
+        "parameters": [{ "name": "workspace_id", "in": "query", "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Owner-scoped soft-deleted stories with their preserved current revisions" } }
+      }
+    },
+    "/stories/{id}": {
+      "get": {
+        "operationId": "getStory",
+        "responses": {
+          "200": {
+            "description": "Committed story projection. Persisted role=assistant,type=reply history entries include the speaker_id and display_name snapshot documented by StoryReplyMessage."
+          }
+        }
+      },
+      "patch": {
+        "operationId": "renameStory",
+        "description": "Renames the story through one validated world_profile authoring command. The base revision is compare-and-swapped, request_id is persisted with the authoring receipt, and retries with the same payload return that receipt without creating another revision.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "required": ["title", "request_id", "base_revision"], "properties": { "title": { "type": "string", "minLength": 1, "maxLength": 120 }, "request_id": { "type": "string", "minLength": 1, "maxLength": 200 }, "base_revision": { "type": "integer", "minimum": 0 } }, "additionalProperties": false } } }
+        },
+        "responses": {
+          "200": { "description": "Current story projection with its durable authoring receipt" },
+          "400": { "description": "Invalid rename request, request_id, base_revision, or title" },
+          "409": { "description": "Stale story revision or request_id reused with a different payload" },
+          "404": { "description": "Story does not exist for this owner" }
+        }
+      },
+      "delete": {
+        "operationId": "deleteStory",
+        "requestBody": { "required": false, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StoryDeleteInput" } } } },
+        "responses": {
+          "204": {
+            "description": "Story tombstoned with owner-scoped cancellation of bound in-flight jobs; legacy requests may omit the idempotency body"
+          }
+        }
+      }
+    },
+    "/stories/{id}/restore": {
+      "post": {
+        "operationId": "restoreStory",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StoryRestoreInput" } } } },
+        "responses": {
+          "200": { "description": "Restored story with a new lifecycle revision; previous revisions, checkpoints, and pins remain intact" },
+          "409": { "description": "Trash revision or lifecycle request conflict" },
+          "404": { "description": "Story is not in the owner trash" }
+        }
+      }
+    },
+    "/stories/{id}/character-inferences": {
+      "get": {
+        "operationId": "getLatestStoryCharacterInferenceCandidate",
+        "description": "Returns the latest unapplied ready candidate for the story character, scoped to its current revision and branch; returns null when none is available.",
+        "parameters": [
+          { "name": "character_id", "in": "query", "required": true, "schema": { "type": "string" } }
+        ],
+        "responses": {
+          "200": { "description": "Safe candidate preview fields, or null" },
+          "404": { "description": "Story not found" }
+        }
+      },
+      "post": {
+        "operationId": "createStoryCharacterInferenceCandidate",
+        "description": "Queues one allowlisted missing field using only the current source window; preview does not write a story revision.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/CharacterInferenceInput" } } }
+        },
+        "responses": {
+          "202": { "description": "Inference task accepted; poll jobs endpoint" },
+          "409": { "description": "Story revision or source window changed" },
+          "422": { "description": "Current source window does not support inference" }
+        }
+      }
+    },
+    "/stories/{id}/character-inferences/{jobId}/apply": {
+      "post": {
+        "operationId": "applyStoryCharacterInferenceCandidate",
+        "description": "Applies the selected field to the existing story character and records inferred provenance and source evidence.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RevisionInput" } } }
+        },
+        "responses": {
+          "200": { "description": "New story revision and applied field receipt" },
+          "409": { "description": "Story revision or candidate source changed" },
+          "422": { "description": "Candidate or source evidence is invalid" }
+        }
+      }
+    },
+    "/stories/{id}/assistant-request-preview": {
+      "post": {
+        "operationId": "previewStoryAssistantRequest",
+        "description": "Builds the same redacted chat-completions body used by the first story-assistant request from current story context, prompt templates, local additions, evidence, and read-only tools. Does not call a provider or persist a job.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["content"], "properties": { "content": { "type": "string", "minLength": 1, "maxLength": 20000 } } } } } },
+        "responses": {
+          "200": {
+            "description": "Redacted endpoint and exact request body preview; API credentials are excluded.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/RequestPreviewResponse" }
+              }
+            }
+          },
+          "400": { "description": "Invalid message content" },
+          "404": { "description": "Story does not exist for this owner." },
+          "503": { "description": "Assistant prompt unavailable" }
+        }
+      }
+    },
+    "/stories/{id}/assistant-messages": {
+      "get": {
+        "operationId": "listStoryAssistantMessages",
+        "description": "Returns assistant prompts and replies from the story revision history. Legacy story-assistant conversations are imported idempotently on first read.",
+        "responses": {
+          "200": {
+            "description": "Current story projection and its saved assistant messages"
+          }
+        }
+      },
+      "post": {
+        "operationId": "submitStoryAssistantMessage",
+        "description": "Saves the user prompt in the story revision before queueing the assistant job. The assistant reads the frozen prompt revision and may call bounded tools to search the pinned source revision, locate exact text by Unicode codepoint offset, read/list chapters, inspect story-state sections, or prepare a preview-only archive change proposal. Tool results return to the model before its final response; proposal tools do not write archive state until a separate user-confirmed authoring action. Its reply and action proposals are appended to the same story history.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["content", "base_revision"],
+                "properties": {
+                  "content": {"type": "string", "maxLength": 20000},
+                  "request_id": {"type": "string", "maxLength": 160},
+                  "base_revision": {"type": "integer", "minimum": 0}
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {"description": "Assistant task accepted and user prompt saved in the story"},
+          "409": {"description": "Story revision or idempotency conflict"}
+        }
+      }
+    },
+    "/stories/{id}/assistant-messages/{messageId}/operations": {
+      "get": {
+        "operationId": "listStoryAssistantOperations",
+        "description": "Returns the durable operation ledger and results for one assistant reply owned by this story.",
+        "responses": {
+          "200": { "description": "Ordered operation ids, arguments and durable receipts. Operation status is queued, running, completed, applied, failed, conflict, unknown or cancelled; a linked asynchronous job exposes its distinct job status and result." },
+          "404": { "description": "The assistant reply does not exist in this story." }
+        }
+      }
+    },
+    "/stories/{id}/assistant-messages/{messageId}/actions/{actionIndex}/preview": {
+      "post": {
+        "operationId": "previewStoryAssistantAction",
+        "description": "Previews the pinned source revision, chapters and ranges for a generate_character_cards proposal without a provider request. For a completed refresh, passing candidate_id returns the fixed-field old-to-new diff, preserves locked fields, and stores a short-lived preview receipt required by the apply call.",
+        "requestBody": { "content": { "application/json": { "schema": { "type": "object", "properties": { "candidate_id": { "type": "string", "minLength": 1 } }, "additionalProperties": false } } } },
+        "responses": {
+          "200": { "description": "Frozen story/source revision and source-scope counts for user review" },
+          "409": { "description": "Proposal, source revision or target identity is stale or conflicting" }
+        }
+      }
+    },
+    "/stories/{id}/assistant-messages/{messageId}/actions/{actionIndex}/retry": {
+      "post": {
+        "operationId": "retryStoryAssistantCharacterGeneration",
+        "description": "Retries only a failed, cancelled, or explicitly acknowledged unknown generate_character_cards operation. The durable assistant operation is rebound to one child job; duplicate retries are rejected, and an unknown upstream result requires acknowledge_duplicate_charge.",
+        "parameters": [
+          { "name": "id", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "messageId", "in": "path", "required": true, "schema": { "type": "string" } },
+          { "name": "actionIndex", "in": "path", "required": true, "schema": { "type": "integer", "minimum": 0 } }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "acknowledge_duplicate_charge": { "type": "boolean" }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "responses": {
+          "400": { "description": "The acknowledgement field is not a JSON boolean or the request contains unsupported fields." },
+          "202": { "description": "A retry child job was accepted and linked to the existing durable operation." },
+          "404": { "description": "The story, assistant reply, or proposed action does not exist." },
+          "409": { "description": "The proposal is stale, the operation is not retryable, an unknown charge was not acknowledged, or another retry won the race." },
+          "422": { "description": "The action is not a character-card generation operation." }
+        }
+      }
+    },
+    "/stories/{id}/assistant-messages/{messageId}/actions/{actionIndex}": {
+      "post": {
+        "operationId": "applyStoryAssistantAction",
+        "description": "Applies a saved assistant proposal through its dedicated service and revision CAS. For authoring_commands, the client first displays a /stories/{id}/commands dry-run preview; confirmed commands use the authoring service and persist its command receipt with the assistant_action_id in the same story revision transaction. Single canonical decision-card deletes are undoable; legacy decision cards and high-impact proposals remain preview-only. For remove_character, the server checks blocking schedule, event, location-resident, and author-message references, unbinds player state if needed, and stores a durable undo receipt without deleting the work's card. For generate_character_cards, the client first previews the source scope and confirms the generation job. Add applies a complete candidate automatically after validation; refresh waits for a second, persisted old-to-new diff preview and an explicit apply confirmation, then atomically writes the artifact, story revision, candidate receipt, and assistant operation receipt while preserving stable ID, locked fields, and runtime state. Stale or legacy proposals are rejected.",
+        "requestBody": { "content": { "application/json": { "schema": { "type": "object", "properties": { "candidate_id": { "type": "string", "minLength": 1 }, "preview_id": { "type": "string", "minLength": 1 }, "base_revision": { "type": "integer", "minimum": 0 } }, "additionalProperties": false } } } },
+        "responses": {
+          "200": {"description": "Updated story projection and action receipt"},
+          "202": {"description": "Confirmed character-card generation job accepted with a durable operation link"},
+          "409": {"description": "Proposal is stale or the story revision changed"}
+        }
+      }
+    },
+    "/stories/{id}/turns": {
+      "post": {
+        "operationId": "submitTurn",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TurnInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "One idempotent turn task accepted"
+          },
+          "409": {
+            "description": "Revision or idempotency conflict"
+          }
+        }
+      }
+    },
+    "/stories/{id}/sync-generated-characters": {
+      "post": {
+        "operationId": "syncGeneratedCharactersToStory",
+        "description": "Applies selected ready candidates for this story's document, then queues character preparation against the resulting story revision. Candidate application results can be partial and are returned per candidate.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "required": ["base_revision"], "properties": { "base_revision": { "type": "integer", "minimum": 0 }, "candidate_ids": { "type": "array", "items": { "type": "string" } }, "request_id": { "type": "string" } } } } }
+        },
+        "responses": {
+          "202": { "description": "Candidate application outcomes and character preparation task result" },
+          "409": { "description": "Story revision changed before synchronization" }
+        }
+      }
+    },
+    "/stories/{id}/prepare-characters": {
+      "post": {
+        "operationId": "prepareStoryCharacters",
+        "description": "Queues source-bound completion for the selected characters, or all characters missing required profile fields. The story is changed only after a complete validated result is applied.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "required": ["base_revision"], "properties": { "base_revision": { "type": "integer", "minimum": 0 }, "request_id": { "type": "string" }, "character_ids": { "type": "array", "items": { "type": "string" } }, "connection_id": { "type": "string" }, "force": { "type": "boolean" } } } } }
+        },
+        "responses": {
+          "202": { "description": "Character runtime job accepted, or a ready no-op result with job_id null when no character needs preparation" },
+          "409": { "description": "Story revision changed" },
+          "400": { "description": "More than 100 characters selected" }
+        }
+      }
+    },
+    "/stories/{id}/timeline": {
+      "get": {
+        "operationId": "getStoryTimeline",
+        "description": "Returns immutable story revisions newest first, including current-branch ancestry and compact cursor, time, and character summaries.",
+        "responses": {
+          "200": { "description": "Revision timeline" },
+          "404": { "description": "Story does not exist for this owner" }
+        }
+      }
+    },
+    "/stories/{id}/source-map": {
+      "get": {
+        "operationId": "getStorySourceMap",
+        "description": "Returns the current source-consumption range and the next 2000 Unicode code points (or fewer at end of source) with their chapter text. Preview ranges do not advance the story cursor or world state.",
+        "responses": {
+          "200": { "description": "Story revision and current/preview source ranges grouped with source chapter text" },
+          "404": { "description": "Story or pinned source chapter does not exist for this owner" }
+        }
+      }
+    },
+    "/stories/{id}/undo": {
+      "post": {
+        "operationId": "undoStoryTurn",
+        "description": "Creates a new revision from the current revision's parent, preserving the existing revision history and branch.",
+        "requestBody": { "required": false, "content": { "application/json": { "schema": { "type": "object", "properties": { "base_revision": { "type": "integer", "minimum": 0 } } } } } },
+        "responses": {
+          "200": { "description": "Restored parent state saved as a new story revision" },
+          "400": { "description": "Story is already at its starting revision" },
+          "404": { "description": "Story or parent revision does not exist" },
+          "409": { "description": "Story revision changed" }
+        }
+      }
+    },
+    "/stories/{id}/prefetch": {
+      "post": {
+        "operationId": "prefetchStorySourceWindows",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "lookahead_rounds": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 8
+                  },
+                  "advance_chars": {
+                    "type": "integer",
+                    "minimum": 10,
+                    "maximum": 20000,
+                    "description": "Must equal the source window size frozen into this story; omitted values use the frozen size."
+                  },
+                  "auto_prepare_next_chapter": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Bounded prefetch job accepted; it does not mutate story state"
+          },
+          "409": {
+            "description": "Story revision or source binding conflict"
+          }
+        }
+      }
+    },
+    "/stories/{id}/turns/{turnId}": {
+      "get": {
+        "operationId": "getTurnReceipt",
+        "responses": {
+          "200": {
+            "description": "Turn status, the stored idempotency/commit receipt when available, and current task status.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": ["status", "receipt", "job"],
+                  "properties": {
+                    "status": { "enum": ["queued", "committed", "failed", "cancelled", "interrupted_unknown"] },
+                    "receipt": { "oneOf": [{ "$ref": "#/components/schemas/Receipt" }, { "type": "null" }] },
+                    "job": {
+                      "type": "object", "required": ["id", "status", "error"],
+                      "properties": {
+                        "id": { "type": "string" },
+                        "status": { "enum": ["queued", "running", "validating", "ready", "failed", "cancelled", "interrupted_unknown"] },
+                        "error": { "oneOf": [{ "type": "object" }, { "type": "null" }] }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/stories/{id}/navigation": {
+      "post": {
+        "operationId": "navigateStory",
+        "description": "Only jump and next_chapter actions are accepted. A direct jump changes the source cursor and branch without restoring old state or requesting generation.",
+        "responses": {
+          "200": {
+            "description": "New immutable navigation revision"
+          },
+          "409": {
+            "description": "Revision conflict"
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["action", "base_revision"],
+                "properties": {
+                  "action": { "type": "string", "enum": ["jump", "next_chapter"] },
+                  "base_revision": { "type": "integer", "minimum": 0 },
+                  "chapter_index": { "type": "integer", "minimum": 0 }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/jobs/{id}": {
+      "get": {
+        "operationId": "getJob",
+        "responses": {
+          "200": {
+            "description": "Task status and safe diagnostics"
+          }
+        }
+      }
+    },
+    "/jobs/{id}/cancel": {
+      "post": {
+        "operationId": "cancelJob",
+        "responses": {
+          "202": {
+            "description": "Cancellation requested"
+          }
+        }
+      }
+    },
+    "/jobs/{id}/retry": {
+      "post": {
+        "operationId": "retryJob",
+        "responses": {
+          "202": {
+            "description": "Explicit retry accepted"
+          }
+        }
+      }
+    },
+    "/events": {
+      "get": {
+        "operationId": "subscribeEvents",
+        "responses": {
+          "200": {
+            "description": "Owner-scoped ordered SSE events"
+          },
+          "410": {
+            "description": "Event cursor expired; refresh projection"
+          }
+        }
+      }
+    },
+    "/connections": {
+      "get": {
+        "operationId": "listConnections",
+        "responses": {
+          "200": {
+            "description": "Non-secret settings and hasKey only"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createConnection",
+        "responses": {
+          "201": {
+            "description": "Connection saved"
+          }
+        }
+      }
+    },
+    "/connections/{id}": {
+      "patch": {
+        "operationId": "updateConnection",
+        "responses": {
+          "200": {
+            "description": "Connection updated"
+          },
+          "409": {
+            "description": "Revision conflict"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteConnection",
+        "responses": {
+          "204": {
+            "description": "Connection removed"
+          }
+        }
+      }
+    },
+    "/connections/{id}/test": {
+      "post": {
+        "operationId": "testConnection",
+        "responses": {
+          "202": {
+            "description": "Connection test task accepted; poll jobs endpoint"
+          },
+          "502": {
+            "description": "Provider failure"
+          }
+        }
+      }
+    },
+    "/preferences": {
+      "get": {
+        "operationId": "getPreferences",
+        "responses": {
+          "200": {
+            "description": "Owner preferences"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "updatePreferences",
+        "responses": {
+          "200": {
+            "description": "Preferences saved"
+          }
+        }
+      }
+    },
+    "/conversations": {
+      "get": {
+        "operationId": "listConversations",
+        "responses": {
+          "200": {
+            "description": "Conversation list"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createConversation",
+        "responses": {
+          "201": {
+            "description": "Conversation created"
+          }
+        }
+      }
+    },
+    "/conversations/{id}/messages": {
+      "get": {
+        "operationId": "listMessages",
+        "responses": {
+          "200": {
+            "description": "Complete message history. Archive-assistant replies store story_id, story_revision, allowlisted actions, and applied-action receipts in metadata_json."
+          }
+        }
+      },
+      "post": {
+        "operationId": "sendMessage",
+        "description": "Legacy compatibility route. New story UI uses /stories/{id}/assistant-messages so prompts, replies, and action receipts are part of the story revision history.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "content"
+                ],
+                "properties": {
+                  "content": {
+                    "type": "string",
+                    "maxLength": 20000
+                  },
+                  "request_id": {
+                    "type": "string"
+                  },
+                  "document_id": {
+                    "type": "string"
+                  },
+                  "mode": {
+                    "type": "string",
+                    "enum": [
+                      "knowledge",
+                      "story",
+                      "archive_assistant"
+                    ]
+                  },
+                  "story_id": {
+                    "type": "string",
+                    "description": "Required when mode is archive_assistant."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Query task accepted"
+          }
+        }
+      }
+    },
+    "/conversations/{id}/messages/{messageId}/actions/{actionIndex}/preview": {
+      "post": {
+        "operationId": "previewArchiveAssistantAction",
+        "description": "Previews a legacy detached-conversation assistant proposal without writing a story revision. Only one clear, ordinary player, world time-note, or character dynamic-field edit can receive a before/after preview for later application; ambiguous and high-impact proposals remain preview-only.",
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": { "type": "object", "required": ["story_id"], "properties": { "story_id": { "type": "string" } }, "additionalProperties": false } } }
+        },
+        "responses": {
+          "200": { "description": "Frozen story revision and before/after changes for user review" },
+          "409": { "description": "Proposal is stale or outside the reversible single-field contract" }
+        }
+      }
+    },
+    "/conversations/{id}/messages/{messageId}/actions/{actionIndex}": {
+      "post": {
+        "operationId": "applyArchiveAssistantAction",
+        "description": "Legacy compatibility route for detached assistant conversation records. New story UI applies proposals through /stories/{id}/assistant-messages/{messageId}/actions/{actionIndex}. Clear single-field player, time-note, character dynamic-state, and relationship metric edits persist a durable before/after receipt and can be undone only while their exact story revision remains current; unsupported or high-impact edits stay preview-only.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "story_id"
+                ],
+                "properties": {
+                  "story_id": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Updated story revision and action receipt"
+          },
+          "409": {
+            "description": "Story revision conflict, stale proposal, or action no longer applies; refresh state and regenerate the proposal."
+          }
+        }
+      }
+    },
+    "/queries": {
+      "post": {
+        "operationId": "queryKnowledge",
+        "responses": {
+          "202": {
+            "description": "Query task accepted"
+          }
+        }
+      }
+    },
+    "/prompts": {
+      "get": {
+        "operationId": "getPromptTemplates",
+        "responses": {
+          "200": {
+            "description": "Global system prompt templates, including archive-assistant, with current values, defaults, supported variables, and a shared optimistic revision.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PromptTemplatesResponse" }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "savePromptTemplates",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["base_revision", "templates"],
+                "properties": {
+                  "base_revision": { "type": "integer", "minimum": 0 },
+                  "templates": {
+                    "type": "object",
+                    "minProperties": 1,
+                    "properties": {
+                      "generation_repair": { "oneOf": [{ "type": "string", "minLength": 1, "maxLength": 32000 }, { "type": "null" }] },
+                      "archive_assistant": { "oneOf": [{ "type": "string", "minLength": 1, "maxLength": 32000 }, { "type": "null" }] },
+                      "story": { "oneOf": [{ "type": "string", "minLength": 1, "maxLength": 32000 }, { "type": "null" }] },
+                      "character_generation": { "oneOf": [{ "type": "string", "minLength": 1, "maxLength": 32000 }, { "type": "null" }] },
+                      "character_generation_legacy": { "oneOf": [{ "type": "string", "minLength": 1, "maxLength": 32000 }, { "type": "null" }] },
+                      "character_inference": { "oneOf": [{ "type": "string", "minLength": 1, "maxLength": 32000 }, { "type": "null" }] },
+                      "character_runtime": { "oneOf": [{ "type": "string", "minLength": 1, "maxLength": 32000 }, { "type": "null" }] }
+                    },
+                    "additionalProperties": false
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Saved prompt templates or restored defaults.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/PromptTemplatesResponse" }
+              }
+            }
+          },
+          "400": { "description": "Invalid prompt format, unsupported template key or invalid variable reference." },
+          "409": { "description": "Prompt revision conflict; reload before saving." }
+        }
+      }
+    },
+    "/usage": {
+      "get": {
+        "operationId": "listUsage",
+        "responses": {
+          "200": {
+            "description": "Token and cache-usage summary plus recent provider attempts; missing cache fields are unknown, failed calls are unsettled, and connection tests are not applicable"
+          }
+        }
+      }
+    },
+    "/character-templates": {
+      "get": {
+        "operationId": "listTemplates",
+        "responses": {
+          "200": {
+            "description": "Templates"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createTemplate",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TemplateInput" } } } },
+        "responses": {
+          "201": {
+            "description": "Template created"
+          }
+        }
+      }
+    },
+    "/character-templates/trash": {
+      "get": { "operationId": "listTemplateTrash", "responses": { "200": { "description": "Soft-deleted templates and metadata revisions" } } }
+    },
+    "/character-templates/{id}": {
+      "get": {
+        "operationId": "getTemplate",
+        "responses": {
+          "200": {
+            "description": "Template with revisions"
+          }
+        }
+      },
+      "patch": {
+        "operationId": "updateTemplate",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TemplateInput" } } } },
+        "responses": {
+          "200": {
+            "description": "New template revision"
+          },
+          "409": {
+            "description": "Revision conflict"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteTemplate",
+        "requestBody": { "required": false, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TemplateLifecycleInput" } } } },
+        "responses": {
+          "200": { "description": "Template moved to trash; all revisions and existing instances are retained" },
+          "409": { "description": "Template metadata revision conflict" }
+        }
+      }
+    },
+    "/character-templates/{id}/restore": {
+      "post": {
+        "operationId": "restoreTemplate",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/TemplateLifecycleInput" } } } },
+        "responses": { "200": { "description": "Restored template without instantiating it into any story" }, "409": { "description": "Template metadata revision conflict" } }
+      }
+    },
+    "/character-templates/{id}/instantiate": {
+      "post": {
+        "operationId": "instantiateTemplate",
+        "description": "Character templates instantiate as document artifacts, saved ready only when the full profile contract passes and otherwise marked draft. Draft instances remain editable but cannot join a new story roster until complete. Decision templates require a story_id, base_revision, and request_id; they create an independent canonical decision card in that story.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "oneOf": [{ "$ref": "#/components/schemas/CharacterTemplateInstantiateInput" }, { "$ref": "#/components/schemas/DecisionTemplateInstantiateInput" }] } } } },
+        "responses": {
+          "201": {
+            "description": "Independent character artifact (ready or draft according to server-side profile completeness) or decision card instance created"
+          },
+          "200": {
+            "description": "Idempotent retry returned the existing decision card instance"
+          }
+        }
+      }
+    },
+    "/stories/{id}/commands": {
+      "get": {
+        "operationId": "listStoryAuthoringReceipts",
+        "parameters": [{ "name": "limit", "in": "query", "schema": { "type": "integer", "minimum": 1, "maximum": 50, "default": 20 } }],
+        "responses": { "200": { "description": "Recent durable authoring receipts with before/after values and current undo status", "content": { "application/json": { "schema": { "type": "object", "required": ["story_id", "receipts"], "properties": { "story_id": { "type": "string" }, "receipts": { "type": "array", "items": { "$ref": "#/components/schemas/StoryAuthoringReceipt" } } } } } } }, "404": { "description": "Story not found" } }
+      },
+      "post": {
+        "operationId": "applyStoryAuthoringCommands",
+        "description": "Applies a validated batch of versioned authoring commands atomically. dry_run returns frozen before/after data without writing. Committed receipts retain before/after values; eligible single ordinary edits can be undone through the operation-specific undo route, guarded by revision compare-and-swap. Message corrections preserve speaker and turn identifiers; only unplayed author messages can be deleted.",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StoryAuthoringCommandInput" } } } },
+        "responses": {
+          "200": { "description": "Dry-run result or committed story revision with command receipt" },
+          "409": { "description": "Base revision or idempotency request conflict" },
+          "422": { "description": "Unsupported entity or invalid command data" }
+        }
+      }
+    },
+    "/stories/{id}/commands/{requestId}": {
+      "get": {
+        "operationId": "getStoryAuthoringReceipt",
+        "parameters": [{ "name": "requestId", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 200 } }],
+        "responses": { "200": { "description": "Durable authoring receipt with before/after values and applied or undone state", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/StoryAuthoringReceipt" } } } }, "404": { "description": "Story or receipt not found" } }
+      }
+    },
+    "/stories/{id}/commands/{requestId}/undo": {
+      "post": {
+        "operationId": "undoStoryAuthoringCommand",
+        "description": "Undoes one eligible command as a new revision. The inverse command is idempotent and uses the original applied revision as a CAS base; unrelated newer edits cause a 409 conflict and remain untouched.",
+        "parameters": [{ "name": "requestId", "in": "path", "required": true, "schema": { "type": "string", "minLength": 1, "maxLength": 200 } }],
+        "responses": { "200": { "description": "Current story and durable undo receipt" }, "404": { "description": "Original authoring receipt not found" }, "409": { "description": "Undo unavailable or story revision changed since the original command" } }
+      }
+    },
+    "/stories/{id}/decision-cards": {
+      "get": {
+        "operationId": "listDecisionCards",
+        "description": "Returns stored story decision cards. Legacy-shaped items are returned without automatic migration.",
+        "responses": { "200": { "description": "Decision cards and current story revision" } }
+      },
+      "post": {
+        "operationId": "createDecisionCard",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["base_revision", "card"], "properties": { "base_revision": { "type": "integer", "minimum": 0 }, "card": { "$ref": "#/components/schemas/DecisionCard" } } } } } },
+        "responses": { "201": { "description": "Created story revision and canonical decision card" }, "200": { "description": "Idempotent retry returned the existing card" }, "409": { "description": "Story revision or card ID conflict" }, "422": { "description": "Decision card does not match the canonical contract" } }
+      }
+    },
+    "/stories/{id}/decision-cards/{cardId}": {
+      "patch": {
+        "operationId": "updateDecisionCard",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["base_revision", "patch"], "properties": { "base_revision": { "type": "integer", "minimum": 0 }, "patch": { "type": "object", "properties": { "name": { "type": "string", "minLength": 1, "maxLength": 100 }, "instructions": { "type": "string", "minLength": 1, "maxLength": 12000 }, "state": { "type": "object" }, "enabled": { "type": "boolean" } }, "additionalProperties": false } } } } } },
+        "responses": { "200": { "description": "Updated canonical decision card and story revision" }, "409": { "description": "Story revision conflict" }, "422": { "description": "Decision card is invalid" } }
+      },
+      "delete": {
+        "operationId": "deleteDecisionCard",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["base_revision"], "properties": { "base_revision": { "type": "integer", "minimum": 0 } } } } } },
+        "responses": { "200": { "description": "Deleted the card and created a new story revision" }, "409": { "description": "Story revision conflict" }, "404": { "description": "Decision card not found" } }
+      }
+    },
+    "/documents/{id}/artifacts": {
+      "get": {
+        "operationId": "listDocumentArtifacts",
+        "parameters": [{ "name": "deleted", "in": "query", "schema": { "type": "string", "enum": ["1"] }, "description": "Set to 1 to list tombstoned aliases." }],
+        "responses": {
+          "200": {
+            "description": "Current immutable artifact aliases"
+          }
+        }
+      },
+      "post": {
+        "operationId": "saveDocumentArtifact",
+        "responses": {
+          "201": {
+            "description": "New immutable artifact revision; template-origin artifacts retain their marker and have ready/draft status recomputed from profile completeness"
+          },
+          "409": {
+            "description": "Base revision conflict"
+          }
+        }
+      }
+    },
+    "/documents/{id}/artifacts/{logicalKey}": {
+      "delete": {
+        "operationId": "deleteArtifactAlias",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ArtifactAliasLifecycleInput" } } } },
+        "responses": { "200": { "description": "Alias tombstoned with affected story pin references; immutable artifact and pins are retained" }, "409": { "description": "Alias metadata revision conflict" } }
+      }
+    },
+    "/documents/{id}/artifacts/{logicalKey}/restore": {
+      "post": {
+        "operationId": "restoreArtifactAlias",
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ArtifactAliasLifecycleInput" } } } },
+        "responses": { "200": { "description": "Restored alias pointer at a new metadata revision" }, "409": { "description": "Alias metadata revision conflict" } }
+      }
+    },
+    "/artifacts/{id}": {
+      "get": {
+        "operationId": "getArtifact",
+        "responses": {
+          "200": {
+            "description": "Immutable artifact revision"
+          }
+        }
+      }
+    },
+    "/generation-candidates": {
+      "get": {
+        "operationId": "listGenerationCandidates",
+        "parameters": [
+          { "in": "query", "name": "document_id", "required": true, "schema": { "type": "string" } },
+          { "in": "query", "name": "limit", "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 40 } }
+        ],
+        "responses": { "200": { "description": "Pending ready/partial candidates and the latest eight generation jobs for this owner's document; retained after reload." } }
+      },
+      "delete": {
+        "operationId": "clearGenerationCandidates",
+        "description": "Deletes candidates for the specified document. If document_id is omitted, deletes all generation candidates owned by the local owner.",
+        "parameters": [{ "in": "query", "name": "document_id", "required": false, "schema": { "type": "string" } }],
+        "responses": { "200": { "description": "Candidate cleanup completed" } }
+      }
+    },
+    "/generation-jobs": {
+      "post": {
+        "operationId": "createGenerationJob",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerationInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Source-scoped character generation task accepted"
+          },
+          "422": {
+            "description": "Empty or invalid source scope"
+          }
+        }
+      }
+    },
+    "/candidates/{id}": {
+      "get": {
+        "operationId": "getGenerationCandidate",
+        "responses": {
+          "200": {
+            "description": "Candidate with exact source citations and inference claims"
+          },
+          "404": {
+            "description": "Candidate not found"
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteGenerationCandidate",
+        "responses": {
+          "200": { "description": "Candidate deleted" },
+          "404": { "description": "Candidate not found for this owner" }
+        }
+      }
+    },
+    "/candidates/{id}/apply": {
+      "post": {
+        "operationId": "applyGenerationCandidate",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CandidateApplyInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Candidate applied as an immutable artifact revision, or atomically applied with the supplied story revision when story_id is present"
+          },
+          "409": {
+            "description": "Source, artifact, story revision, branch, epoch, or field-lock conflict; the atomic story path leaves both artifact and story unchanged"
+          }
+        }
+      }
+    },
+    "/stories/{id}/checkpoints": {
+      "get": {
+        "operationId": "listStoryCheckpoints",
+        "responses": {
+          "200": {
+            "description": "Story checkpoints; each item includes metadata_version for optimistic metadata updates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": ["id", "name", "origin", "metadata_version", "created_at", "revision", "state_hash"],
+                    "properties": {
+                      "id": { "type": "string" },
+                      "name": { "type": "string" },
+                      "origin": { "type": "string", "enum": ["manual"], "description": "Only explicitly saved checkpoints are returned by this endpoint." },
+                      "metadata_version": { "type": "integer", "minimum": 1 },
+                      "created_at": { "type": "string" },
+                      "revision": { "type": "integer", "minimum": 0 },
+                      "state_hash": { "type": "string" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createStoryCheckpoint",
+        "responses": {
+          "200": {
+            "description": "Idempotent replay of the same checkpoint creation request"
+          },
+          "201": {
+            "description": "Checkpoint pins the current immutable revision"
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "request_id",
+                  "base_revision",
+                  "name"
+                ],
+                "properties": {
+                  "request_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 200
+                  },
+                  "base_revision": {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 120
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/stories/{id}/checkpoints/{checkpointId}": {
+      "patch": {
+        "operationId": "renameStoryCheckpoint",
+        "responses": {
+          "200": { "description": "Checkpoint name updated" },
+          "409": { "description": "Story revision, checkpoint metadata version, or request ID conflict" }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["request_id", "base_revision", "expected_metadata_version", "name"],
+                "properties": {
+                  "request_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                  "base_revision": { "type": "integer", "minimum": 0 },
+                  "expected_metadata_version": { "type": "integer", "minimum": 1 },
+                  "name": { "type": "string", "minLength": 1, "maxLength": 120 }
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "deleteStoryCheckpoint",
+        "responses": {
+          "200": { "description": "Checkpoint removed; the operation receipt remains available for idempotent replay" },
+          "409": { "description": "Story revision, checkpoint metadata version, or request ID conflict" }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["request_id", "base_revision", "expected_metadata_version"],
+                "properties": {
+                  "request_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                  "base_revision": { "type": "integer", "minimum": 0 },
+                  "expected_metadata_version": { "type": "integer", "minimum": 1 }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/stories/{id}/checkpoints/{checkpointId}/restore": {
+      "post": {
+        "operationId": "restoreStoryCheckpoint",
+        "responses": {
+          "200": {
+            "description": "Checkpoint restored as a new immutable revision; request_id replay returns the original result without creating another revision"
+          },
+          "409": {
+            "description": "Revision or request ID conflict"
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": ["request_id", "base_revision"],
+                "properties": {
+                  "request_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                  "base_revision": { "type": "integer", "minimum": 0 }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "/stories/{id}/edits": {
+      "post": {
+        "operationId": "editStoryState",
+        "responses": {
+          "200": {
+            "description": "Whitelisted player, world, dynamic character, or temporary NPC edit as a new revision"
+          },
+          "409": {
+            "description": "Revision conflict"
+          }
+        },
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/StoryEditInput" }
+            }
+          }
+        }
+      }
+    },
+    "/documents/{id}/search": {
+      "get": {
+        "operationId": "searchDocument",
+        "responses": {
+          "200": {
+            "description": "Codepoint-based occurrence hits with source ranges"
+          }
+        }
+      }
+    },
+    "/connections/import-local": {
+      "post": {
+        "operationId": "importLocalConnections",
+        "responses": {
+          "200": {
+            "description": "Local provider config imported with keys encrypted into this Web data directory"
+          },
+          "404": {
+            "description": "Local config missing"
+          },
+          "422": {
+            "description": "Unsupported local config format"
+          }
+        }
+      }
+    },
+    "/conversations/{id}": {
+      "patch": {
+        "operationId": "updateConversation",
+        "responses": {
+          "200": {
+            "description": "Conversation renamed or archived"
+          }
+        }
+      }
+    },
+    "/documents/{id}/prepared-chapters/{chapterId}": {
+      "get": {
+        "operationId": "getPreparedChapter",
+        "responses": {
+          "200": {
+            "description": "Current prepared chapter artifact or null; sentence_cards contain one source-verified quote and normalized codepoint range per card"
+          }
+        }
+      }
+    },
+    "/backups/export": {
+      "get": {
+        "operationId": "exportPortableWebBackup",
+        "responses": {
+          "200": {
+            "description": "Consistent Web application backup; excludes authentication and provider credentials",
+            "content": {
+              "application/vnd.chuanshu.web-bundle": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/backups/imports/validate": {
+      "post": {
+        "operationId": "validatePortableWebBackup",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/vnd.chuanshu.web-bundle": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Dry-run counts, blob checks, idempotency state, and conflicts"
+          },
+          "413": {
+            "description": "Bundle exceeds configured byte limit"
+          },
+          "422": {
+            "description": "Bundle schema or references are invalid"
+          }
+        }
+      }
+    },
+    "/backups/imports": {
+      "post": {
+        "operationId": "restorePortableWebBackup",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/vnd.chuanshu.web-bundle": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Additive atomic restore receipt or idempotent no-op"
+          },
+          "409": {
+            "description": "Existing IDs conflict; no database rows are changed"
+          },
+          "413": {
+            "description": "Bundle exceeds configured byte limit"
+          }
+        }
+      }
+    }
+  },
+  "x-planned-route-families": {
+    "semantic_index_and_media": [
+      "/indexes"
+    ],
+    "migration_and_backup": [
+      "/migrations",
+      "/exports"
+    ]
+  }
+}

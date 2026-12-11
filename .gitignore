@@ -1,0 +1,37 @@
+# Local configuration, user data and exports
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.sqlite*
+*.db
+*.db-*
+*.log
+*.zip
+*.tar
+*.tgz
+*.bak
+*.backup
+**/data/
+**/data-*/
+**/blobs/
+**/backups/
+**/bootstrap-token
+**/ai_connections.json
+**/ai_credentials.json
+server/story-hidden.txt
+deploy/
+shared/schema/source-manifest.json
+artifacts/
+scratch/
+work/
+
+# Editor and test output
+node_modules/
+coverage/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.import

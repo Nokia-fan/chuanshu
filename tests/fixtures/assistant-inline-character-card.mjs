@@ -1,0 +1,73 @@
+export const INLINE_CHARACTER_SOURCE_TEXT = `第一章：阿青是一名女旅人，来自旧城，经营一家小书店。她待人温和而细心，22岁，ISFJ，性格耐心、谨慎，身份关键词是旅人和店主。她有黑色齐肩直发，眉眼清秀，身形修长匀称。她穿浅色衬衫、深色长裤和黑色布鞋，未穿戴外套、内衣、内裤和袜子，未佩戴饰物，手中拿着一本旧书。她住在旧城书店附近，常住旧城旅店。后文她伤重倒地，神情绝望，双手按住伤口、蜷坐地上，心理只想着复仇，并有受伤、仇恨和亲密经历。`;
+
+export function makeInlineCharacterCardAction(name = '阿青', { age = '22岁' } = {}) {
+  return {
+    type: 'import_character_card',
+    summary: `新增${name}角色卡`,
+    character: {
+      cardVersion: 2,
+      schemaVersion: 'rumu-parity-v1',
+      id: 'model-selected-id-must-not-be-trusted',
+      fixed: {
+        name,
+        gender: '女',
+        role: '旧城书店经营者',
+        description: '待人温和细心，做事耐心谨慎。',
+        background: '来自旧城，经营一家小书店。',
+        firstMessage: '后文剧情对白，不应写入初始卡。',
+        age,
+        mbti: 'ISFJ',
+        personalityKeywords: ['耐心', '谨慎'],
+        identityKeywords: ['旅人', '店主'],
+        hairColor: '黑色',
+        appearance: '眉眼清秀。',
+        body: '身形修长匀称。',
+      },
+      temporary: {
+        location: { path: ['旧城', '小书店'] },
+        present: true,
+        behavior: '伤重倒地，等待复仇。',
+        expression: '绝望',
+        expressionKey: 'despair',
+        psychology: '只想着复仇。',
+        pose: { upper: '双手按住伤口', lower: '蜷坐地上' },
+        holdingItem: '一本旧书',
+        effects: ['后文剧情造成的重伤'],
+        scheduleExceptions: ['后文临时停业'],
+      },
+      variable: {
+        hairStyle: '齐肩直发',
+        clothing: {
+          underwear: '未穿戴', underpants: '未穿戴', top: '浅色衬衫', bottom: '深色长裤',
+          outerwear: '未穿戴', socks: '未穿戴', shoes: '黑色布鞋', other: '未佩戴',
+        },
+        attitude: '对玩家怀有后期仇恨',
+        relationship: { affection: 85, trust: 12, familiarity: 90 },
+        intimacy: { sexualStatus: '已有经历', totalCount: 3, partnerCounts: [{ name: '他人', count: 3 }] },
+        memories: ['后文剧情经历'],
+        socialIdentity: '旅人',
+        residentLocation: { path: ['旧城', '旅店'] },
+        effects: ['后文剧情造成的重伤'],
+        sceneActivity: '在地上等待救援',
+        development: ['后文剧情成长'],
+      },
+      sceneParticipation: { mode: 'local' },
+      temporaryNpc: { status: 'active', remainingTurns: 5 },
+      field_locks: { fixed: { background: 'spoofed lock' } },
+      extra: {
+        chuanshu: { instance_active: true, field_locks: { fixed: { background: 'spoofed lock' } }, source_evidence: { fake: { quote: 'fabricated' } } },
+        runtime_state: { sceneActivity: '后文仍在追杀敌人' },
+        web_origin_template: { id: 'spoofed-template' },
+      },
+    },
+    citations: [{ id: 'E1' }],
+    field_evidence: [
+      'fixed.name', 'fixed.gender', 'fixed.role', 'fixed.description', 'fixed.background',
+      'fixed.age', 'fixed.mbti', 'fixed.personalityKeywords', 'fixed.identityKeywords',
+      'fixed.hairColor', 'fixed.appearance', 'fixed.body', 'temporary.location',
+      'temporary.holdingItem', 'variable.hairStyle', 'variable.clothing',
+      'variable.socialIdentity', 'variable.residentLocation',
+    ].map((field) => ({ field, citation_ids: ['E1'] })),
+    inferred_fields: [],
+  };
+}
