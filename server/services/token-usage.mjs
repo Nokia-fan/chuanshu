@@ -169,6 +169,7 @@ export function mergeProviderUsage(usages = []) {
     provider: providers.length === 1 ? providers[0] : providers.length ? 'multiple' : 'compatible',
     model: models.length === 1 ? models[0] : models.length ? 'multiple' : '',
     input_tokens: inputTokens, output_tokens: sumIfComplete('output_tokens'), total_tokens: sumIfComplete('total_tokens'),
+    ...(rows.some(item=>item.thinking_ignored===true)?{thinking_ignored:true}:{}),
     reasoning_tokens: sumIfComplete('reasoning_tokens'), visible_output_chars: sumIfComplete('visible_output_chars'),
     provider_duration_ms: providerDurationMs, call_count: callCount,
     cached_tokens: cacheKnown ? cachedTokens : null,

@@ -4,7 +4,7 @@ import { buildChatCompletionPayload } from '../../server/services/provider-clien
 
 function payload({ enableThinking = null, reasoningEffort = null, thinkingBudget = null, jsonOutput = true, thinkingAdapter } = {}) {
   return buildChatCompletionPayload({
-    connection: { model: 'deepseek-v4.1-flash', options: thinkingAdapter ? { thinking_adapter: thinkingAdapter } : {} },
+    connection: { model: 'legacy-compatible', options: thinkingAdapter ? { thinking_adapter: thinkingAdapter } : {} },
     messages: [],
     maxTokens: 8192,
     enableThinking,

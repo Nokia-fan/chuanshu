@@ -263,10 +263,11 @@ test('browser assistant previews source, confirms a complete character job, and 
     }
 
     await page.goto(baseUrl, { waitUntil: 'domcontentloaded' });
+    assert.equal(await page.locator('#card-first-message,#character-card-first-message').count(),0,'retired opening lines stay absent');
     for (const id of [
-      'card-name', 'card-role', 'card-gender', 'card-age', 'card-mbti', 'card-hair-color', 'card-description', 'card-background', 'card-first-message', 'card-appearance', 'card-body',
+      'card-name', 'card-role', 'card-gender', 'card-age', 'card-mbti', 'card-hair-color', 'card-description', 'card-background', 'card-appearance', 'card-body',
       'card-personality', 'card-identity', 'character-card-name', 'character-card-role', 'character-card-gender', 'character-card-age', 'character-card-mbti', 'character-card-hair-color', 'character-card-description',
-      'character-card-background', 'character-card-first-message', 'character-card-appearance', 'character-card-body',
+      'character-card-background', 'character-card-appearance', 'character-card-body',
       'character-card-personality', 'character-card-identity',
     ]) {
       assert.equal(await page.locator(`#${id}`).evaluate((element) => element.maxLength), -1, `${id} must not impose a fixed profile field length cap`);

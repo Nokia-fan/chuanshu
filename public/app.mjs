@@ -316,7 +316,8 @@ function formatUsageLabel(usage, durationMs = null) {
   else if (cacheKnown) cache = `缓存命中已知 ${tokens(usage.cached_tokens)} tokens${cacheUnknown ? ` · ${cacheUnknown} 次未提供` : ''}`;
   const reasoning = Number.isFinite(usage.reasoning_tokens) ? ` · 推理 ${tokens(usage.reasoning_tokens)} tokens` : '';
   const calls=usage.request_count>1?' · '+usage.request_count+' 次请求合计':'';
-  const mismatch=usage.thinking_effort==='none' && usage.reasoning_tokens>0?' · 已选关闭，接口仍计入推理':'';
+  const mismatch=usage.thinking_ignored || (usage.thinking_effort==='none' && usage.reasoning_tokens>0)
+    ? (usage.reasoning_tokens>0?' · 已选关闭，接口仍计入推理':' · 已选关闭，接口仍返回推理内容') : '';
   const visibleOutput = Number.isFinite(usage.visible_output_chars) ? ` · 可见正文 ${tokens(usage.visible_output_chars)} 字符` : '';
   const actualDurationMs = durationMs ?? usage.duration_ms;
   const durationText = actualDurationMs != null && Number.isFinite(Number(actualDurationMs))
@@ -5415,7 +5416,7 @@ function generationScope() {
       right_chars: Math.max(0, Math.min(20000, Number($('#generation-right')?.value ?? 500) || 0)),
       align_mode: terms.length ? 'exact' : 'chapter'
     },
-    context_window: Number($('#generation-context-window').value) || undefined
+    context_window: generationContextWindow()
   };
 }
 $('#character-generation-panel').addEventListener('toggle', () => {
@@ -5601,6 +5602,37 @@ saveGenerationPrompt.addEventListener('click', async () => {
   } finally { saveGenerationPrompt.disabled = false; }
 });
 
+function taskThinking(enabled,effort,budget) {
+  return enabled===true
+    ? {enable_thinking:true,thinking_effort:effort||'auto',thinking_budget:Number(budget)||null}
+    : {enable_thinking:false,thinking_effort:'none',thinking_budget:null};
+}
+function generationThinking() {
+  return taskThinking($('#generation-enable-thinking').checked,$('#generation-thinking-effort').value,$('#generation-thinking-budget').value);
+}
+function syncGenerationThinking() {
+  const off=!$('#generation-enable-thinking').checked;
+  const effort=$('#generation-thinking-effort');
+  effort.disabled=off || effort.options.length<2;
+  $('#generation-thinking-budget').disabled=off;
+}
+$('#generation-enable-thinking').addEventListener('change',syncGenerationThinking);
+syncGenerationThinking();
+
+const contextHint=$('#generation-source-help').textContent;
+function generationContextWindow() {
+  const input=$('#generation-context-window'), raw=input.value.trim();
+  const parts=/^([0-9]+)\s*([kKmM]?)$/.exec(raw);
+  const tokens=parts ? Number(parts[1])*({k:1024,m:1048576}[parts[2].toLowerCase()]||1) : NaN;
+  const invalid=raw && !Number.isSafeInteger(tokens);
+  const tooSmall=raw && tokens<1024;
+  input.setCustomValidity(invalid?'请填 8192、8K 这样的整数上限，或留空自动适配。':'');
+  $('#generation-source-help').textContent=invalid ? input.validationMessage
+    : tooSmall ? raw+' 小于 1024 tokens，将自动适配。若指千，请加 K，例如 4K。'
+    : raw ? '本次上限 '+tokens.toLocaleString('zh-CN')+' tokens，包含提示词、原文和输出。' : contextHint;
+  return !invalid && !tooSmall && raw ? tokens : undefined;
+}
+$('#generation-context-window').addEventListener('input',generationContextWindow);
 $('#generation-ai-params-details')?.addEventListener('toggle', (e) => {
   if (e.target.open) ensureGenerationPromptLoaded();
 });
@@ -5615,8 +5647,10 @@ $('#start-character-generation').addEventListener('click', async () => {
   const button = $('#start-character-generation');
   updateGenerationPlan();
   const contextWindow=$('#generation-context-window');
-  if(!contextWindow.reportValidity() || (contextWindow.value && !Number.isSafeInteger(Number(contextWindow.value)))) {
-    contextWindow.focus();showToast('上下文请填写正整数，或留空自动适配。','error');return;
+  generationContextWindow();
+  if(!contextWindow.checkValidity()) {
+    $('#generation-ai-params-details').open=true;
+    contextWindow.focus(); contextWindow.reportValidity(); return;
   }
   for (const id of ['retry-count','candidate-limit','left','right']) {
     const input = $('#generation-' + id);
@@ -5665,9 +5699,7 @@ $('#start-character-generation').addEventListener('click', async () => {
           temperature: Number($('#generation-temperature')?.value) || 0.7,
           top_p: Number($('#generation-top-p')?.value) || 0.95,
           max_tokens: maxTok === 0 ? 0 : (maxTok || 0),
-          enable_thinking: $('#generation-enable-thinking')?.checked ?? false,
-          thinking_effort: $('#generation-thinking-effort')?.value ?? 'auto',
-          thinking_budget: Number($('#generation-thinking-budget')?.value) || null
+          ...generationThinking()
         }
       });
       enqueued = true;
@@ -6360,7 +6392,8 @@ async function regenerateCharacterCandidate(candidate, button, status, results) 
       selected_chapter_indices: selectedIndices,
       target_names: [name],
       keyword_spec: { patterns: [chapterPattern], left_chars: leftChars, right_chars: rightChars, align_mode: 'exact' },
-      context_window: Number($('#generation-context-window')?.value) || undefined,
+      context_window: generationContextWindow(),
+      ...generationThinking(),
       max_tokens: 0,
       candidate_limit: 1,
       request_id: crypto.randomUUID()
@@ -9577,8 +9610,8 @@ $('#story-assistant-form').addEventListener('submit',async(event)=>{
     const settings=latestStory.state.world?.assistant_settings||{};
     const payload={content,request_id:crypto.randomUUID(),base_revision:latestStory.revision,thread_id:threadId,
       temperature:settings.temperature,...(settings.max_tokens!==undefined?{max_tokens:Number(settings.max_tokens)}:{}),
-      input_budget:settings.input_budget??12000,top_p:settings.top_p,enable_thinking:settings.enable_thinking,
-      thinking_effort:settings.thinking_effort,max_retries:settings.max_retries,max_tool_rounds:2,max_tool_calls:8};
+      input_budget:settings.input_budget??12000,top_p:settings.top_p,
+      ...taskThinking(settings.enable_thinking,settings.thinking_effort,settings.thinking_budget),max_retries:settings.max_retries,max_tool_rounds:2,max_tool_calls:8};
     postStarted=true;
     const {result}=await submitWithRevisionRecovery({submit:(body)=>request(`/api/v1/stories/${encodeURIComponent(storyId)}/assistant-messages`,{method:'POST',body}),readCurrent:()=>request(`/api/v1/stories/${encodeURIComponent(storyId)}`),payload,originalStory:latestStory,isBound:()=>assistantBindingMatches(storyId,threadId,bindingEpoch)});
     if(!assistantBindingMatches(storyId,threadId,bindingEpoch))return;

@@ -91,7 +91,7 @@ export function storyThinkingRequest(connection,value) {
   const adapter=options.thinking_adapter ?? (deepseek?'deepseek':null);
   const selected=adapter==='deepseek' && !options.thinking_adapter
     ? {...connection,options:{...options,thinking_adapter:adapter}} : connection;
-  const effort=level==='max' && !['auto','deepseek','reasoning_effort'].includes(adapter)?'high':level;
+  const effort=level==='max' && !['auto','deepseek','deepseek_responses','reasoning_effort'].includes(adapter)?'high':level;
   return {connection:selected,enableThinking:level!=='none',reasoningEffort:effort};
 }
 

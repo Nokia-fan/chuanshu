@@ -52,7 +52,17 @@ async function flow(t,width,height,{small=false,interrupted=false}={}) {
     await at('#generation-target-names').fill(groupNames.slice(0,4).join('、'));
     await at('#generation-terms').fill('阿青');
     for (const side of ['left','right'])await at('#generation-'+side).fill('20000');
-    if(small)await at('#generation-context-window').fill('8192');
+    const advanced=at('#generation-ai-params-details > summary');
+    if(!await at('#generation-context-window').isVisible())await advanced.click();
+    await at('#generation-context-window').fill(small?'8K':'4');
+    assert.match(await at('#generation-source-help').innerText(),small?/8,192/:/自动适配/);
+    const check=at('#generation-enable-thinking'), level=at('#generation-thinking-effort');
+    assert.ok(await level.isDisabled());
+    await check.check();await level.selectOption('high');await at('#generation-thinking-budget').fill('4096');
+    await check.uncheck();
+    assert.ok(await level.isDisabled() && await at('#generation-thinking-budget').isDisabled());
+    assert.equal(await level.inputValue(),'high');
+    await advanced.click();
     assert.equal(await at('#generation-candidate-limit').inputValue(),'4');
     await shot('form');await fits('#character-generation-dialog');
     await at('#preview-generation-scope').click();
@@ -77,6 +87,9 @@ async function flow(t,width,height,{small=false,interrupted=false}={}) {
     assert.match(await covered.innerText(),small?/分批提取/:/一次发送/);
     assert.equal(posts.length,1);
     assert.equal(posts[0].context_window,small?8192:undefined);
+    assert.equal(posts[0].enable_thinking,false);
+    assert.equal(posts[0].thinking_effort,'none');
+    assert.equal(posts[0].thinking_budget,null);
     assert.equal(ctx.calls.filter(c=>c.payload.task==='complete_character_instances').length,1);
     if(!small)assert.equal(ctx.calls.length,1);
     if(interrupted)assert.equal(ctx.calls.length,8);

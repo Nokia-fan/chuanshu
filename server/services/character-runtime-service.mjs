@@ -204,7 +204,7 @@ export class CharacterRuntimeService {
     return this.provider.request({
       ownerId:job.owner_id, connection, purpose:'character_runtime', jobId:job.id,
       promptSnapshot:request.prompt_snapshot, localPrompt:request.world?.prompt || '',
-      maxTokens:limit > 0 ? limit : 0, temperature:0.35, jsonOutput:true, timeoutMs:180000,
+      maxTokens:limit > 0 ? limit : 0, temperature:0.35, jsonOutput:true, enableThinking:false, timeoutMs:180000,
       messages:[promptMessage('character_runtime', {}), {role:'user',content:JSON.stringify(payload)}]
     });
   }

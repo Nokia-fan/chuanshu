@@ -6,13 +6,24 @@ import { sanitizeAndParseJson } from '../http/json-repair.mjs';
 // Freeze the estimate with the job. A proxy can advertise a smaller window.
 const DEEPSEEK_LARGE = /(?:^|\/)deepseek-(?:flash|v4(?:\.1)?-(?:flash|pro))(?:-|$)/i;
 const positive = n => Number.isSafeInteger(Number(n)) && Number(n)>0 ? Number(n) : null;
+// The form accepts 8K as well as 8192. A bare single-/double-digit
+// value is usually the headcount from older forms, never a usable token cap.
+// Only discard unusable manual hints, never a limit asserted by the provider.
+export function manualContextWindow(raw) {
+  const value = String(raw ?? '').trim();
+  const parts = /^([0-9]+)\s*([kKmM]?)$/.exec(value);
+  if (!parts) return null;
+  const tokens = Number(parts[1]) * ({k:1024,m:1048576}[parts[2].toLowerCase()] || 1);
+  return Number.isSafeInteger(tokens) && tokens >= 1024 ? tokens : null;
+}
 export function sourceContext(connection, override) {
   const opts = connection.options || {};
   const declared = [opts.context_window,opts.context_length,opts.contextWindow,opts.max_context_tokens,connection.context_window].map(positive).find(Boolean);
   const model = connection.model || connection.chat_model || '';
   const recognized = DEEPSEEK_LARGE.test(model) ? 1048576 : null;
-  const limit = positive(override) || declared || recognized || 131072;
-  return {version:2,context_window:limit,origin:positive(override)?'manual':declared?'connection':recognized?'model':'estimate'};
+  const manual = manualContextWindow(override);
+  const limit = manual || declared || recognized || 131072;
+  return {version:2,context_window:limit,origin:manual?'manual':declared?'connection':recognized?'model':'estimate'};
 }
 
 // An estimate, never a replacement for usage returned by the provider. Allow
@@ -38,7 +49,7 @@ function messageSize(messages) {
 function outputReserve(window,parameters) {
   // This is headroom in the plan only. It never sets or changes max_tokens.
   return positive(parameters.max_tokens) || Math.min(Math.floor(window*0.30),
-    8192+Math.min(20,parameters.candidate_limit || 1)*2048+(parameters.thinking_budget || 0));
+    8192+Math.min(20,parameters.candidate_limit || 1)*2048+(parameters.enable_thinking === true ? positive(parameters.thinking_budget) || 0 : 0));
 }
 
 export function sourceCoverage(mode,total,read,parts,done) {
@@ -124,8 +135,12 @@ function fromFacts(facts,original) {
   return {catalog,promptRanges,originalCatalog:original,notes:facts.map(({name,fact})=>({name,fact})),plain:true};
 }
 
-function noRoom() {
-  return new HttpError(422,'generation_context_too_small','提示词和预留输出已占满模型上下文。请核对上下文设置，或调低输出上限。');
+function noRoom(window,reserve,parameters) {
+  const reason=positive(parameters.max_tokens)?'设置的最大输出':'自动预留输出';
+  const help=positive(parameters.max_tokens)?'请增大上下文或调低最大输出。':'请将高级设置里的上下文上限留空自动适配，或精简提示词。';
+  return new HttpError(422,'generation_context_too_small',
+    '模型上下文上限为 '+window+' tokens，'+reason+'为 '+reserve+' tokens，余量放不下提示词和原文。'+help,
+    {context_window:window,output_reserve:reserve});
 }
 
 // Run once per job, before automatic name discovery, grouping or retry logic.
@@ -136,7 +151,7 @@ export async function prepareCharacterSource({preview,request,renderFinal,read,p
   const window=smallerWindow || request.source_context.context_window;
   const reserve=outputReserve(window,parameters);
   const available=window-reserve-128;
-  if(available<=0) throw noRoom();
+  if(available<=0) throw noRoom(window,reserve,parameters);
   const ranges=preview.ranges;
   const full=buildGenerationEvidence(ranges);
   full.plain=true;
@@ -152,12 +167,12 @@ export async function prepareCharacterSource({preview,request,renderFinal,read,p
     return {...complete(full,'direct',1),estimatedTokens:rawCost+reserve};
   }
   const base=await measure({catalog:new Map(),promptRanges:[],plain:true});
-  if(base+200>=available) throw noRoom();
+  if(base+200>=available) throw noRoom(window,reserve,parameters);
   const focus=parameters.local_prompt || '';
   const limit=Math.min(96,Math.max(3,Math.floor(reserve/95)));
   const messages=(items,merge,n=limit)=>readingMessages(items,names,merge,focus,n);
   const room=merge=>available-messageSize(messages([],merge))-64;
-  if(room(false)<128 || room(true)<128) throw noRoom();
+  if(room(false)<128 || room(true)<128) throw noRoom(window,reserve,parameters);
   // E segments are at most 350 Unicode points. This also splits a single
   // oversized chapter without cutting a surrogate pair or dropping its tail.
   const pieces=[...full.catalog].map(([id,entry])=>({id,text:entry.quote}));

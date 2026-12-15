@@ -2,6 +2,7 @@ import { readStoryInstructions, rejectInstructionEcho } from './story-instructio
 import { createHash, randomUUID } from 'node:crypto';
 import { HttpError } from '../http/errors.mjs';
 import { normalizeProviderUsage, unsettledProviderUsage } from './token-usage.mjs';
+import { chatThinkingAdapter, useResponsesForOff, responsesPayload, responsesResult, readResponsesStream } from './provider-responses.mjs';
 import { buildThinkingOptions } from './provider-thinking-options.mjs';
 
 const safeError = (status, payload = {}) => {
@@ -22,7 +23,7 @@ const safeError = (status, payload = {}) => {
 };
 
 function normalizeEndpointUrl(baseUrl, subpath) {
-  const clean = String(baseUrl || '').replace(/\/$/, '').replace(/\/chat\/completions\/?$/i, '').replace(/\/models\/?$/i, '');
+  const clean = String(baseUrl || '').replace(/\/$/, '').replace(/\/(?:chat\/completions|responses)\/?$/i, '').replace(/\/models\/?$/i, '');
   return new URL(`${clean}/${subpath.replace(/^\//, '')}`);
 }
 
@@ -210,7 +211,7 @@ export function buildChatCompletionPayload({
   }
 
   Object.assign(requestPayload, buildThinkingOptions({
-    adapter: connection.options?.thinking_adapter,
+    adapter: chatThinkingAdapter(connection, enableThinking),
     enableThinking,
     reasoningEffort,
     thinkingBudget,
@@ -223,6 +224,16 @@ export function buildChatCompletionPayload({
   return requestPayload;
 }
 
+function prepareRequest(options) {
+  const {connection,enableThinking}=options;
+  const chat=buildChatCompletionPayload(options);
+  const endpoint=normalizeEndpointUrl(connection.base_url, 'chat/completions');
+  const responses=useResponsesForOff(connection,endpoint,chat,enableThinking);
+  return responses
+    ? {url:normalizeEndpointUrl(connection.base_url,'responses'),requestPayload:responsesPayload(chat),responses}
+    : {url:endpoint,requestPayload:chat,responses};
+}
+
 export class ProviderClient {
   constructor({ db, timeoutMs = 45000, prompts = null }) { this.db = db; this.timeoutMs = timeoutMs; this.prompts = prompts; }
 
@@ -233,10 +244,10 @@ export class ProviderClient {
       promptSnapshot ||= await this.prompts.get(ownerId);
       messages = this.prompts.apply(messages, { snapshot: promptSnapshot, purpose, localPrompt, variables: promptVariables });
     }
-    const endpoint = normalizeEndpointUrl(connection.base_url, 'chat/completions');
+    const {url:endpoint,requestPayload}=prepareRequest({connection,messages,maxTokens,temperature,topP,jsonOutput,enableThinking,reasoningEffort,thinkingBudget,tools,toolChoice});
     return {
       endpoint: `${endpoint.origin}${endpoint.pathname}`,
-      body: buildChatCompletionPayload({ connection, messages, maxTokens, temperature, topP, jsonOutput, enableThinking, reasoningEffort, thinkingBudget, tools, toolChoice }),
+      body: requestPayload,
       prompt_revision: promptSnapshot?.revision ?? null
     };
   }
@@ -250,8 +261,7 @@ export class ProviderClient {
     if (instructions) messages = [{role:'system',content:instructions},...messages];
     const deliver = instructions ? onDelta : null;
     if (deliver) onDelta = null; // Never stream an unvalidated echo into a browser.
-    const url = normalizeEndpointUrl(connection.base_url, 'chat/completions');
-    const requestPayload = buildChatCompletionPayload({ connection, messages, maxTokens, temperature, topP, jsonOutput, enableThinking, reasoningEffort, thinkingBudget, tools, toolChoice, onDelta });
+    const {url,requestPayload,responses}=prepareRequest({ connection, messages, maxTokens, temperature, topP, jsonOutput, enableThinking, reasoningEffort, thinkingBudget, tools, toolChoice, onDelta });
     const requestFingerprint = createHash('sha256').update(JSON.stringify({ url: url.href, model: connection.model, messages, requestPayload })).digest('hex');
     const attemptId = randomUUID();
     const startedAt = new Date().toISOString();
@@ -274,7 +284,9 @@ export class ProviderClient {
         throw safeError(response.status, payload);
       }
       let result;
-      if (requestPayload.stream) result = await this.#readSse(response, onDelta);
+      if (responses) result = requestPayload.stream
+        ? await readResponsesStream(response,onDelta) : responsesResult(await response.json());
+      else if (requestPayload.stream) result = await this.#readSse(response, onDelta);
       else result = await response.json();
       const choice = result.choices?.[0] || {};
       let content = typeof choice.message?.content === 'string'
@@ -285,7 +297,8 @@ export class ProviderClient {
         type: String(item.type || 'function'),
         function: { name: String(item.function?.name || ''), arguments: String(item.function?.arguments || '{}') }
       })) : [];
-      let protocolError = null;
+      let protocolError = result.responses_error
+        ? new HttpError(502,'provider_invalid_response','模型接口未返回完整的 Responses 结果，请检查连接的协议设置。',{retryable:false}) : null;
       if (providerProtocolMarkerPattern.test(content)) {
         const parsedDsml = parseDsmlToolCalls(content);
         if (parsedDsml.valid) toolCalls = toolCalls.length ? toolCalls : parsedDsml.toolCalls;
@@ -297,6 +310,10 @@ export class ProviderClient {
       const finishedAt = new Date().toISOString();
       const durationMs = Math.max(0, Math.round(new Date(finishedAt).getTime() - new Date(startedAt).getTime()));
       usage.duration_ms = durationMs;
+      const off=enableThinking===false || requestPayload.thinking?.type==='disabled' ||
+        requestPayload.reasoning_effort==='none' || requestPayload.enable_thinking===false;
+      if (off && (usage.reasoning_tokens>0 || result.reasoning_seen ||
+          choice.message?.reasoning_content?.trim?.() || /<think>\s*\S/i.test(content))) usage.thinking_ignored=true;
       if (instructions) {
         try {
           let decoded;
@@ -368,6 +385,7 @@ export class ProviderClient {
     let usage = null;
     let model = '';
     let finishReason = '';
+    let reasoningSeen = false;
     for (;;) {
       const { done, value } = await reader.read();
       buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
@@ -382,13 +400,14 @@ export class ProviderClient {
         model ||= String(event.model || '');
         if (event.usage) usage = event.usage;
         const choice = event.choices?.[0] || {};
+        if (choice.delta?.reasoning_content?.trim?.()) reasoningSeen=true;
         const delta = choice.delta?.content;
         if (typeof delta === 'string') { content += delta; onDelta(delta); }
         if (choice.finish_reason) finishReason = choice.finish_reason;
       }
       if (done) break;
     }
-    return { model, usage, choices: [{ message: { content }, finish_reason: finishReason }] };
+    return { model, usage, reasoning_seen:reasoningSeen, choices: [{ message: { content }, finish_reason: finishReason }] };
   }
 
 }

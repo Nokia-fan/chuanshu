@@ -1060,7 +1060,11 @@ export class QueryService {
     const localPrompt=archiveAssistantLocalPrompt(story);
     const messages=[archiveAssistantSystem(story,evidence),...(localPrompt?[localPrompt]:[]),...history,{role:'user',content}];
     const toolChoice=isReadOnlyArchiveRequest(content)&&isSourceLookupRequest(content)?'required':'auto';
+    const savedThinking=story.state.world?.assistant_settings || {};
+    const previewThinking=(payload.enable_thinking ?? savedThinking.enable_thinking)===true;
     const preview=await this.provider.previewRequest({
+      enableThinking:previewThinking, reasoningEffort:previewThinking ? payload.thinking_effort ?? savedThinking.thinking_effort : 'none',
+      thinkingBudget:previewThinking ? payload.thinking_budget ?? savedThinking.thinking_budget : null,
       ownerId,connection,purpose:'chat',messages,maxTokens:connection.options.max_tokens !== undefined ? Number(connection.options.max_tokens) : 0,
       temperature:connection.options.temperature??0.2,jsonOutput:true,tools:STORY_ASSISTANT_TOOLS,
       toolChoice,promptSnapshot
@@ -1192,6 +1196,7 @@ export class QueryService {
       contextRevisionId=story.current_revision_id;
     }
     const localPrompt=String(story.state.world.assistant_prompt||'');
+    const enableThinking=(payload.enable_thinking !== undefined ? payload.enable_thinking : settings.enable_thinking) === true;
     const request={
       session_id:storyId,story_id:storyId,workspace_id:story.workspace_id,
       thread_id:threadId,
@@ -1202,9 +1207,9 @@ export class QueryService {
       max_tokens: payload.max_tokens !== undefined ? payload.max_tokens : (settings.max_tokens !== undefined ? settings.max_tokens : 0),
       top_p: payload.top_p !== undefined ? payload.top_p : settings.top_p,
       input_budget: payload.input_budget !== undefined ? payload.input_budget : (settings.input_budget??DEFAULT_ASSISTANT_HISTORY_BUDGET),
-      enable_thinking: payload.enable_thinking !== undefined ? payload.enable_thinking : settings.enable_thinking,
-      thinking_effort: payload.thinking_effort !== undefined ? payload.thinking_effort : settings.thinking_effort,
-      thinking_budget: payload.thinking_budget !== undefined ? payload.thinking_budget : settings.thinking_budget,
+      enable_thinking: enableThinking,
+      thinking_effort: enableThinking ? (payload.thinking_effort ?? settings.thinking_effort ?? 'auto') : 'none',
+      thinking_budget: enableThinking ? (payload.thinking_budget ?? settings.thinking_budget) : null,
       max_retries: payload.max_retries !== undefined ? payload.max_retries : settings.max_retries,
       message_id:requestId,assistant_turn_id:requestId,content,context_revision_id:contextRevisionId,
       base_epoch:Number(story.state.generation_epoch)||0,request_id:requestId,
@@ -1391,7 +1396,7 @@ export class QueryService {
               maxTokens: maxTok, temperature: temp, jsonOutput: true, promptSnapshot: request.prompt_snapshot,
               timeoutMs: Math.max(15000, Math.min(180000, Number(connection.options?.request_timeout_ms) || 120000)),
               ...(request.top_p !== undefined ? { topP: request.top_p } : {}),
-              ...(request.enable_thinking !== undefined ? { enableThinking: request.enable_thinking, reasoningEffort: request.thinking_effort, thinkingBudget: request.thinking_budget } : {}),
+              enableThinking: request.enable_thinking === true, reasoningEffort: request.thinking_effort, thinkingBudget: request.thinking_budget,
               tools:finalRound&&request.inline_card_final_json===true?null:STORY_ASSISTANT_TOOLS,
               toolChoice:finalRound&&request.inline_card_final_json===true?null:finalRound?'none':round===0&&isReadOnlyArchiveRequest(request.content)&&isSourceLookupRequest(request.content)?'required':'auto'
             });

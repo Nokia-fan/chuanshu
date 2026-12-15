@@ -2,7 +2,7 @@
 
 # 今晚，从雾港出发
 
-**[下载两篇原创试读 TXT（ZIP）](https://github.com/Nokia-fan/chuanshu/releases/download/v0.2.0/Chuanshu-Demo-v0.2.0.zip)**　·　[下载并启动穿书](../README.md#第一次游玩)
+**[下载两篇原创试读 TXT（ZIP）](https://github.com/Nokia-fan/chuanshu/releases/download/v0.2.1/Chuanshu-Demo-v0.2.1.zip)**　·　[下载并启动穿书](../README.md#第一次游玩)
 
 1. 解压试读包，得到「雾港夜航.txt」和「旧城来信.txt」。也可以把下方两篇正文分别另存为同名 UTF-8 文本。
 2. 点「工作区」旁的 ＋，新建「雾港故事集」。点侧栏「导入作品」，在作品库点「＋ 导入作品」，选择第一篇。

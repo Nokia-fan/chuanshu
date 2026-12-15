@@ -252,3 +252,35 @@ test('new story restores each candidate’s home and starting scene separately, 
   assert.equal(role.present,true);
   assert.equal(c.calls.length,1);
 });
+
+test('tiny headcounts cannot exhaust a short generation, real provider and manual limits remain binding',async t=>{
+  const c=await fixture(t,{text:'第一章 归来\n阿青站在渡口。她说：“我回来了。”\n第二章 新月\n阿青抬头看月亮。'});
+  const model={model:'deepseek-flash',options:{context_window:4096}};
+  for (const raw of [4,12,'4','12','',null]) {
+    const source=sourceContext(model,raw);
+    assert.equal(source.context_window,4096);
+    assert.equal(source.origin,'connection');
+  }
+  assert.equal(sourceContext({options:{context_window:512}},12).context_window,512);
+  assert.equal(sourceContext(model,'8K').context_window,8192);
+  assert.equal(sourceContext(model,'12k').context_window,12288);
+  assert.equal(sourceContext(model,2048).context_window,2048);
+  for (const cap of [4,12,'4K']) {
+    const before=c.calls.length;
+    const job=await c.generate({context_window:cap,target_names:['阿青'],candidate_limit:1,
+      enable_thinking:false,thinking_effort:'high',thinking_budget:8192,max_tokens:0});
+    completeCoverage(job,'direct',25);
+    assert.equal(c.calls.length,before+1);
+    const {wire}=c.calls.at(-1);
+    assert.equal(wire.thinking?.type,'disabled');
+    assert.equal(wire.thinking_budget,undefined);
+    assert.equal(wire.max_thinking_tokens,undefined);
+    assert.notEqual(wire.reasoning_effort,'high');
+    assert.equal(wire.max_tokens,undefined);
+  }
+  const before=c.calls.length;
+  const refused=await c.generate({context_window:1024,max_tokens:1024});
+  assert.equal(refused.error.code,'generation_context_too_small');
+  assert.match(refused.error.message,/1024 tokens/);
+  assert.equal(c.calls.length,before);
+});

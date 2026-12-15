@@ -1,10 +1,10 @@
-<p align="center"><strong>穿书 · Web</strong>　·　<a href="README.en.md">English</a>　·　<a href="https://github.com/Nokia-fan/chuanshu/releases/tag/v0.2.0">v0.2.0 更新记录</a></p>
+<p align="center"><strong>穿书 · Web</strong>　·　<a href="README.en.md">English</a>　·　<a href="https://github.com/Nokia-fan/chuanshu/releases/tag/v0.2.1">v0.2.1 更新记录</a></p>
 
 <p align="center"><img src="docs/assets/storefront.jpg" alt="穿书。读到这一页，你会怎么选？在浏览器里扮演书中人，给故事另一个结局。" width="100%"></p>
 
 <p align="center">
-  <a href="https://github.com/Nokia-fan/chuanshu/releases/download/v0.2.0/Chuanshu-Web-v0.2.0-windows-x64.zip"><img src="docs/assets/windows.png" width="46%" alt="下载 Windows x64 版，含 Node.js，解压即用"></a>
-  <a href="https://github.com/Nokia-fan/chuanshu/releases/download/v0.2.0/Chuanshu-Web-v0.2.0.zip"><img src="docs/assets/download.png" width="46%" alt="下载通用 Web 版，需自备 Node.js 24"></a>
+  <a href="https://github.com/Nokia-fan/chuanshu/releases/download/v0.2.1/Chuanshu-Web-v0.2.1-windows-x64.zip"><img src="docs/assets/windows.png" width="46%" alt="下载 Windows x64 版，含 Node.js，解压即用"></a>
+  <a href="https://github.com/Nokia-fan/chuanshu/releases/download/v0.2.1/Chuanshu-Web-v0.2.1.zip"><img src="docs/assets/download.png" width="46%" alt="下载通用 Web 版，需自备 Node.js 24"></a>
 </p>
 
 <p align="center"><b>本地阅读 × AI 互动故事</b>　·　MIT 开源<br>离线阅读与搜索　·　AI 需自备模型连接</p>
@@ -25,6 +25,8 @@
 **点图选一条路，在 GitHub 看这一轮的结果。** 安装后，你还可以自己写第三种行动。比如把信递给船工，问他昨晚有没有见过另一个你。
 
 <sub>取自穿书实际界面。试读使用原创短文、虚构角色和模拟回复，点击不会调用模型。截图中的用量仅供演示。</sub>
+
+**v0.2.1**　关闭思考时，角色生成和问答会忽略上次的强度与预算。生成角色的上下文上限移到了「高级设置」，留空自动适配。[查看设置说明](docs/guide.md#控制思考和上下文)
 
 ## 这一次，带他们去另一本书
 
@@ -56,12 +58,12 @@
 
 | 下载 | 解压后怎么打开 |
 | --- | --- |
-| [Windows x64 版](https://github.com/Nokia-fan/chuanshu/releases/download/v0.2.0/Chuanshu-Web-v0.2.0-windows-x64.zip) | 自带 Node.js。完整解压，双击 `Start.cmd`，等浏览器打开。游玩时保留终端窗口。 |
-| [通用 Web 版](https://github.com/Nokia-fan/chuanshu/releases/download/v0.2.0/Chuanshu-Web-v0.2.0.zip) | 安装 [Node.js](https://nodejs.org/en/download) 24.19.0 或更新的 24.x 版本。在解压目录运行 `node server.mjs`。Windows 也可双击 `Start.cmd`。 |
+| [Windows x64 版](https://github.com/Nokia-fan/chuanshu/releases/download/v0.2.1/Chuanshu-Web-v0.2.1-windows-x64.zip) | 自带 Node.js。完整解压，双击 `Start.cmd`，等浏览器打开。游玩时保留终端窗口。 |
+| [通用 Web 版](https://github.com/Nokia-fan/chuanshu/releases/download/v0.2.1/Chuanshu-Web-v0.2.1.zip) | 安装 [Node.js](https://nodejs.org/en/download) 24.19.0 或更新的 24.x 版本。在解压目录运行 `node server.mjs`。Windows 也可双击 `Start.cmd`。 |
 
-两个包都无需安装 npm 依赖。浏览器没自动打开时，访问 [本机页面](http://127.0.0.1:4177)。按 `Ctrl+C` 停止服务。[版本记录和校验值](https://github.com/Nokia-fan/chuanshu/releases/tag/v0.2.0)
+两个包都无需安装 npm 依赖。浏览器没自动打开时，访问 [本机页面](http://127.0.0.1:4177)。按 `Ctrl+C` 停止服务。[版本记录和校验值](https://github.com/Nokia-fan/chuanshu/releases/tag/v0.2.1)
 
-1. **导入作品。** 点「工作区」旁的 ＋，再点「导入作品」。选一本有权使用的小说，或解压[两篇原创试读 TXT](https://github.com/Nokia-fan/chuanshu/releases/download/v0.2.0/Chuanshu-Demo-v0.2.0.zip)，逐篇导入。还没有模型也能阅读和检索。
+1. **导入作品。** 点「工作区」旁的 ＋，再点「导入作品」。选一本有权使用的小说，或解压[两篇原创试读 TXT](https://github.com/Nokia-fan/chuanshu/releases/download/v0.2.1/Chuanshu-Demo-v0.2.1.zip)，逐篇导入。还没有模型也能阅读和检索。
 2. **设好开局。** 在「全局设置」中配置自己的模型连接。点「新建故事」，选择起始章节，填下名字、时间、地点和当前处境。
 3. **走进故事。** 生成角色并挑选加入名册，或先和路过的人说句话。遇到想重来的时刻，点「存档点」，给这一刻起个名字。
 
@@ -77,7 +79,7 @@
 | 找到准确的段落 | 「原文」中的手动推进可按段落或码点前进、后退。上下滚动只会加载更多文字。 |
 | 修正分章 | 在作品库点「重新分章」，先检查预览，再确认应用。 |
 | 调整人物和叙述 | 设置玩家当前处境，锁定希望保留的字段。给不同存档挂载不同文本提示词，或单独写一份。 |
-| 核对模型开销 | 角色生成可查看原文覆盖率。扮演时按存档调节思考强度，每轮查看接口报告的输入、输出与缓存命中。可用档位和用量明细取决于模型接口。 |
+| 核对模型开销 | 角色生成可查看原文覆盖率。扮演时按存档调节思考强度，每轮查看接口报告的输入、输出、推理用量与缓存命中。可用档位和用量明细取决于模型接口。 |
 | 提前揭开秘密 | 角色的身份、记忆和条件反应分别管理。即使没读到揭晓的那一章，也能通过行动触发已有记忆。 |
 | 留下临时人物 | 直接互动的人物可以临场出现、逐步补充资料。固定后长期保留，也可以收藏常去的地点。 |
 | 共用同一个世界观 | 同一工作区的书共用角色仓库。模板可以反复加入不同故事，每个实例独立成长。 |
@@ -98,7 +100,7 @@ cd chuanshu
 node server.mjs
 ```
 
-在源码目录使用 `npm test` 运行单元与集成测试。测试使用隔离数据和模拟模型。前端在 [public](https://github.com/Nokia-fan/chuanshu/tree/v0.2.0/public)，后端在 [server](https://github.com/Nokia-fan/chuanshu/tree/v0.2.0/server)，原文窗口、角色和状态规则在 [shared](https://github.com/Nokia-fan/chuanshu/tree/v0.2.0/shared)。
+在源码目录使用 `npm test` 运行单元与集成测试。测试使用隔离数据和模拟模型。前端在 [public](https://github.com/Nokia-fan/chuanshu/tree/v0.2.1/public)，后端在 [server](https://github.com/Nokia-fan/chuanshu/tree/v0.2.1/server)，原文窗口、角色和状态规则在 [shared](https://github.com/Nokia-fan/chuanshu/tree/v0.2.1/shared)。
 
 [反馈问题](https://github.com/Nokia-fan/chuanshu/issues)时请附上操作步骤、系统和浏览器版本，先移除密钥、个人存档和私有正文。
 

@@ -2021,7 +2021,7 @@ export class GenerationService {
     const response = await this.provider.request({
       ownerId: job.owner_id, connection, purpose: 'character_inference', jobId: job.id, promptSnapshot:request.prompt_snapshot,localPrompt:request.local_prompt||'',
       messages: inferencePrompt({ ...request, source_range: request.source_range }, source.text),
-      maxTokens: request.parameters.max_tokens, temperature: request.parameters.temperature, jsonOutput: true
+      maxTokens: request.parameters.max_tokens, temperature: request.parameters.temperature, jsonOutput: true, enableThinking: false
     });
     if (['length', 'max_tokens'].includes(String(response.finish_reason || '').toLowerCase())) throw new HttpError(422, 'inference_response_truncated', '字段推定响应达到输出上限后被截断。');
     const parsed = parseJson(response.content);
@@ -2165,7 +2165,8 @@ export class GenerationService {
     }
     const snapshot = safeConnection(await this.connections.snapshot(ownerId, payload.connection_id || '', 'chat', {workspaceId}));
     const enableThinking = payload.enable_thinking === true;
-    const thinkingEffort = typeof payload.thinking_effort === 'string' && payload.thinking_effort ? payload.thinking_effort : null;
+    const thinkingEffort = !enableThinking ? 'none'
+      : typeof payload.thinking_effort === 'string' && payload.thinking_effort ? payload.thinking_effort : 'auto';
     const thinkingBudget = enableThinking
       ? (Number.isInteger(Number(payload.thinking_budget)) && Number(payload.thinking_budget) >= 1024
           ? Math.min(8192, Number(payload.thinking_budget))
@@ -2255,8 +2256,14 @@ export class GenerationService {
   }
 
   async execute(job) {
-    const request = job.request || JSON.parse(job.request_json || '{}');
+    let request = job.request || JSON.parse(job.request_json || '{}');
     if(!request.source_context || !isCompleteProfilePolicy(request.parameters.profile_policy)) return this.#generateCards(job,request,{});
+    // Existing jobs can be explicitly retried from an older client. The
+    // original failure occurred before any provider call or accepted batch.
+    const plan=request.source_context;
+    if (plan.origin==='manual' && plan.context_window<1024) {
+      request={...request,source_context:sourceContext(request.connection_snapshot || {})};
+    }
     const state={};
     const fallbackKey=digest(canonicalJson([request.request_id,request.source_revision,request.source_context]));
     const marker=await this.db.get('SELECT * FROM job_batches WHERE job_id=? AND batch_index=?',[job.id,-2])
@@ -2379,7 +2386,7 @@ export class GenerationService {
         if(plan&&['requesting','unknown'].includes(plan.status)&&!request.explicit_retry)throw new HttpError(502,'provider_result_unknown','名单发现结果未知，不会自动重发。');
         await saveBatchRequest(this.db,job.id,-1,planKey,promptVersion);
         sourceState.pendingIndex=-1;
-        const result=await this.provider.request({ownerId,connection,purpose:'character_generation',jobId:job.id,promptSnapshot:request.prompt_snapshot,maxTokens:request.parameters.max_tokens,temperature:0,jsonOutput:true,timeoutMs:120000,messages:[{role:'system',content:'只从原文发现明确出现的人物姓名，返回 JSON {"names":["姓名"]}。不得生成角色卡，不得凑数，不得发明姓名。按原文首次出现排序，数量不超过 candidate_limit。'},{role:'user',content:canonicalJson({task:'discover_character_names',candidate_limit:request.parameters.candidate_limit,source_ranges:material?.evidence.notes?material.evidence.promptRanges:preview.ranges.map(({text})=>({text})),...(material?.evidence.notes?{source_notes:material.evidence.notes}:{})})}]});
+        const result=await this.provider.request({ownerId,connection,purpose:'character_generation',jobId:job.id,promptSnapshot:request.prompt_snapshot,maxTokens:request.parameters.max_tokens,temperature:0,jsonOutput:true,enableThinking:false,timeoutMs:120000,messages:[{role:'system',content:'只从原文发现明确出现的人物姓名，返回 JSON {"names":["姓名"]}。不得生成角色卡，不得凑数，不得发明姓名。按原文首次出现排序，数量不超过 candidate_limit。'},{role:'user',content:canonicalJson({task:'discover_character_names',candidate_limit:request.parameters.candidate_limit,source_ranges:material?.evidence.notes?material.evidence.promptRanges:preview.ranges.map(({text})=>({text})),...(material?.evidence.notes?{source_notes:material.evidence.notes}:{})})}]});
         sourceState.pendingIndex=null;
         if(['length','max_tokens'].includes(result.finish_reason))throw new HttpError(422,'generation_discovery_truncated','发现名单输出被截断，未冻结名单。');
         let names;
