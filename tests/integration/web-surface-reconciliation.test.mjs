@@ -73,11 +73,17 @@ test('previously undocumented Web route branches match their OpenAPI contracts o
   assert.equal(timeline.response.status, 200, JSON.stringify(timeline.payload));
   assert.ok(timeline.payload.some((item) => item.revision === renamed.payload.revision && item.current_ancestry));
 
-  const undoRejected = await call(`/api/v1/stories/${encodeURIComponent(storyId)}/undo`, { method: 'POST', body: { base_revision: renamed.payload.revision } });
-  assert.equal(undoRejected.response.status, 409, JSON.stringify(undoRejected.payload));
-  assert.equal(undoRejected.payload.error.code, 'undo_state_conflict');
-  const undone = await call(`/api/v1/stories/${encodeURIComponent(storyId)}`);
-  assert.equal(undone.payload.state.world.title, '改名后的故事');
+  const undoName = await call('/api/v1/stories/'+storyId+'/undo', {method:'POST',body:{base_revision:renamed.payload.revision}});
+  assert.equal(undoName.response.status,200,JSON.stringify(undoName.payload.error));
+  assert.equal(undoName.payload.state.world.title,'原始故事标题');
+  assert.equal(undoName.payload.can_redo_turn,true);
+  const redoName = await call('/api/v1/stories/'+storyId+'/redo', {method:'POST',body:{
+    base_revision:undoName.payload.revision,branch_id:undoName.payload.current_branch_id,request_id:'redo-rename'
+  }});
+  assert.equal(redoName.response.status,200);
+  const undone = await call('/api/v1/stories/'+storyId);
+  assert.equal(undone.payload.state.world.title,'改名后的故事');
+  assert.equal(undone.payload.revision,redoName.payload.revision);
 
   const prepared = await call(`/api/v1/stories/${encodeURIComponent(storyId)}/prepare-characters`, { method: 'POST', body: { base_revision: undone.payload.revision } });
   assert.equal(prepared.response.status, 202, JSON.stringify(prepared.payload));

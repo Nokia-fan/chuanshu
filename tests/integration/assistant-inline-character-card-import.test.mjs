@@ -132,7 +132,10 @@ test('assistant inline character card previews source then imports without anoth
   assert.equal(importedCharacter.fixed.name,'阿青','the server action remains authoritative over client-supplied JSON');
   assert.equal(importedCharacter.id,preview.payload.character.id);
   assert.equal(importedCharacter.present,true);
-  assert.deepEqual(importedCharacter.sceneParticipation,{mode:'local'});
+  assert.deepEqual(importedCharacter.location.path,['旧城','小书店']);
+  assert.deepEqual(importedCharacter.temporary.location.path,importedCharacter.location.path);
+  assert.deepEqual(confirmation.payload.story.state.world.player.location.path,story.state.world.player.location.path);
+  assert.deepEqual(importedCharacter.sceneParticipation,{mode:'none'});
   assert.equal(importedCharacter.temporaryNpc,undefined,'model-supplied temporary NPC controls are discarded');
   assert.equal(importedCharacter.field_locks,undefined,'model-supplied field locks are discarded');
   const importedArtifacts=await runtime.cards.listArtifacts(runtime.ownerId,imported.document.id);

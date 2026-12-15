@@ -136,6 +136,74 @@ function hasIntimacyStatus(value, mode = 'refresh_existing') {
   return typeof value === 'string' && (mode !== 'new_complete' && value.trim() === '' || isMeaningfulText(value));
 }
 
+// English mood tags from older saves and model replies are not display text.
+// These short fallbacks never replace an authored Chinese expression.
+const expressionLabels=new Map([
+  ['neutral','神色平静'],['calm','神色平静'],['normal','神色如常'],
+  ['happy','眉眼带笑'],['joyful','喜上眉梢'],['smile','面带微笑'],['smiling','面带微笑'],
+  ['worried','眉间透着担忧'],['worry','面露忧色'],['anxious','神色焦急'],['nervous','神情紧张'],
+  ['sad','神色黯然'],['angry','面露怒色'],['surprised','面露惊讶'],['shocked','满脸震惊'],
+  ['confused','一脸疑惑'],['scared','面露惧色'],['fearful','面露惧色'],['afraid','面露惧色'],
+  ['shy','面露羞涩'],['embarrassed','神色尴尬'],['tired','面带倦色'],['relieved','神色放松下来'],
+  ['serious','神情严肃'],['curious','目光好奇'],['excited','神情兴奋'],['annoyed','面露不耐'],
+  ['varied','神色几经变化'],['hungry','面露饥色'],['sigh','轻轻叹了口气'],['sighing','轻轻叹气'],
+  ['frown','眉头微皱'],['frowning','眉头微皱'],['smirk','嘴角微挑'],['grin','咧嘴一笑'],
+  ['tearful','眼含泪光'],['crying','泪流满面'],['cold','神色冷淡'],['wary','神色警惕']
+]);
+
+export function describeExpression(temporary) {
+  const {expression,expressionKey}=temporary||{};
+  if(expression==='' || expression===null)return '';
+  for(const raw of [expression,expressionKey]) {
+    if(typeof raw!=='string' || !raw.trim())continue;
+    const value=raw.trim();
+    if(/\p{Script=Han}/u.test(value)) {
+      // Some providers put the label and the description in opposite fields.
+      return value.replace(/^(?:\[([a-z_-]+)\]|([a-z_-]+)\s*[:：])\s*/i,
+        (prefix,a,b)=>expressionLabels.has((a||b).toLowerCase())?'':prefix);
+    }
+  }
+  for(const raw of [expression,expressionKey]) {
+    if(typeof raw!=='string' || !raw.trim())continue;
+    const value=raw.trim();
+    const tag=value.toLowerCase().replace(/^[\s*"'(\[<]+|[\s*\]"')>.!。！]+$/g,'');
+    if(expressionLabels.has(tag))return expressionLabels.get(tag);
+    if(raw===expression && !/^[a-z][a-z0-9_-]*(?: [a-z_-]+)?$/i.test(tag))return value;
+  }
+  return '';
+}
+
+// Keep edits and source records intact. The projection fills only the
+// unexplained portion, never assigning it to a known person by association.
+const unknownPartner = /^(?:未知|不详|无|未提及|不明|不清楚|未知对象|对象不详|unknown|none|null)$/iu;
+export function partnerDescription(row) {
+  for (const field of ['name','partnerName','partner_name','relation','relationship','role','label','description']) {
+    const value = row?.[field];
+    if (typeof value === 'string' && value.trim() && !unknownPartner.test(value.trim())) return value.trim();
+  }
+  return '对象不详';
+}
+
+export function describeIntimacyPartners(record) {
+  if (!isRecord(record) || !Number.isSafeInteger(record.totalCount) || record.totalCount <= 0) return record;
+  let remaining = record.totalCount;
+  const rows = Array.isArray(record.partnerCounts) ? record.partnerCounts : [];
+  const partnerCounts = rows.map(row => {
+    if (!isRecord(row)) return row;
+    const count = Number(row.count);
+    if (Number.isSafeInteger(count) && count > 0) remaining -= count;
+    const name = partnerDescription(row);
+    return row.name === name ? row : { ...row, name };
+  });
+  if (remaining > 0) {
+    const index = partnerCounts.findIndex(row => row?.name === '对象不详' &&
+      Object.keys(row).every(key => key === 'name' || key === 'count') && Number.isSafeInteger(row.count) && row.count >= 0);
+    if (index < 0) partnerCounts.push({ name:'对象不详', count:remaining });
+    else partnerCounts[index] = { name:'对象不详', count:partnerCounts[index].count + remaining };
+  }
+  return { ...record, partnerCounts };
+}
+
 function hasPartnerCounts(value) {
   return Array.isArray(value) && value.every((partner) => isRecord(partner)
     && isMeaningfulText(partner.name)
@@ -144,6 +212,14 @@ function hasPartnerCounts(value) {
 }
 
 function hasPresentValue(card, path, mode = 'refresh_existing') {
+  // Empty hands, unworn layers and no permanent residence are valid on
+  // either generation path. An absent key is still a missing field.
+  if (mode === 'new_complete' || mode === 'refresh_existing') {
+    const value = valueAt(card, path);
+    if ((path.startsWith('variable.clothing.') || path === 'temporary.holdingItem') && value==='') return true;
+    if (path==='variable.residentLocation' && Array.isArray(value?.path) && !value.path.length &&
+        !['locationId','id','label','name'].some(key=>value[key])) return true;
+  }
   if (path === 'fixed.age' && mode === 'new_complete') return normalizeExactNumericAge(valueAt(card, path)) !== null;
   if (path === 'fixed.personalityKeywords' || path === 'fixed.identityKeywords') {
     return hasKeywords(valueAt(card, path));
@@ -315,6 +391,27 @@ export function inspectProfileCompleteness(card, { mode = 'refresh_existing', dy
 /** Return profile paths that are incomplete or contain optional placeholder text. */
 export function missingCharacterProfile(card, { dynamic = true } = {}) {
   return inspectProfileCompleteness(card, { mode: 'refresh_existing', dynamic }).issues.map((issue) => issue.path);
+}
+
+
+/** An existing story can have empty equipment slots and no assigned home.
+ * Keep those states distinct from an omitted key, and never ask the model
+ * to invent relationship history, unlock authored fields or rewrite memories.
+ * New cards use the explicit-empty rules above and still require core details. */
+export function missingRuntimeProfile(card, locks = card?.extra?.chuanshu?.field_locks) {
+  return REQUIRED_PROFILE_PATHS.filter((path) => {
+    if (path.startsWith('variable.relationship.') || path.startsWith('variable.intimacy.')) return false;
+    if (locks?.[path]?.locked && path !== 'fixed.name') return false;
+    const value = valueAt(card, path);
+    if (path === 'temporary.holdingItem' || path.startsWith('variable.clothing.')) {
+      if (value === null || (typeof value === 'string' && !value.trim())) return false;
+    }
+    if (path === 'variable.residentLocation') {
+      if (value === null || (typeof value === 'string' && !value.trim())) return false;
+      if (Array.isArray(value?.path) && !value.path.length) return false;
+    }
+    return !hasPresentValue(card, path);
+  });
 }
 
 /** Whether a field may be filled by a creative, non-historical inference. */

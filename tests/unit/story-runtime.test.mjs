@@ -101,6 +101,45 @@ test('applies bounded relationships and appends new effects without consuming th
   assert.equal(character.variable.effects.find((effect) => effect.id === 'turn-old').remainingTurns, 1);
 });
 
+test('physical conditions persist, report recovery and do not let deceased actors speak or walk', () => {
+  const {state,intent}=fixture();
+  intent.participating_character_ids=['char-a'];
+  const play=(world,changes)=>validateAndApply(output({world:{},spatialChanges:[],...changes}),{...state,world},intent,'story-1');
+  const effects=world=>Object.fromEntries(world.characters[0].temporary.effects.filter(effect=>effect.condition&&effect.active).map(effect=>[effect.condition,effect.label]));
+  const first=play(state.world,{
+    player:{conditionChanges:{ill:'感冒'}},
+    characterChanges:[{id:'char-a',conditionChanges:{injured:'手臂擦伤',asleep:true,'魔力枯竭':'暂时无法施法'}}]
+  });
+  assert.deepEqual(effects(first),{injured:'受伤（手臂擦伤）',asleep:'睡眠','魔力枯竭':'魔力枯竭（暂时无法施法）'});
+  assert.equal(first.player.effects[0].label,'生病（感冒）');
+  const second=play(first,{characterChanges:[{id:'char-a',conditionChanges:{asleep:false,unconscious:true,'魔力枯竭':false}}]});
+  assert.deepEqual(effects(second),{injured:'受伤（手臂擦伤）',unconscious:'失去意识'});
+  assert.equal(second.messages.filter(m=>m.type==='state_changes').at(-1).state_changes.some(c=>c.item_id==='condition:asleep'&&c.after.active===false),true);
+  const third=play(second,{characterChanges:[{id:'char-a',conditionChanges:{unconscious:false,dead:true}}]});
+  assert.equal(effects(third).dead,'死亡');
+  const fourth=play(third,{replies:[{id:'char-a',text:'模拟错误回答'}],spatialChanges:output().spatialChanges});
+  assert.deepEqual(fourth.characters[0].location.path,third.characters[0].location.path);
+  assert.equal(fourth.messages.some(message=>message.content==='模拟错误回答'),false);
+  assert.equal(effects(fourth).dead,'死亡');
+  assert.equal(fourth.player.effects[0].active,true);
+  const revived=play(fourth,{player:{conditionChanges:{ill:false}},characterChanges:[{id:'char-a',conditionChanges:{dead:false,injured:false}}],replies:[{id:'char-a',text:'故事明确恢复了意识。'}]});
+  assert.deepEqual(effects(revived),{});
+  assert.equal(revived.player.effects[0].active,false);
+  assert.equal(revived.messages.at(-2).type,'reply');
+});
+
+test('obedience supports large signed changes independently of other relationships',()=>{
+  const {state,intent}=fixture();
+  const play=(world,delta)=>validateAndApply(output({world:{},spatialChanges:[],characterChanges:[{id:'char-a',relationshipDelta:delta}]}),{...state,world},intent,'obedience');
+  const first=play(state.world,{obedience:30,trust:30});
+  assert.equal(first.characters[0].variable.relationship.obedience,30);
+  assert.equal(first.characters[0].variable.relationship.trust,6);
+  const second=play(first,{'服从':-48});
+  assert.equal(second.characters[0].variable.relationship.obedience,-18);
+  assert.equal(play(second,{obedience:150}).characters[0].variable.relationship.obedience,100);
+  assert.equal(play(second,{obedience:-150}).characters[0].variable.relationship.obedience,-100);
+});
+
 test('preserves stay, makes none keep location, and limits remote participation to established references', () => {
   const { state, intent } = fixture();
   state.world.characters[0].sceneParticipation = { mode: 'local', marker: 'preserved' };
@@ -164,7 +203,14 @@ test('creates evidence-bound temporary NPCs and resolves their aliases for repli
   assert.equal(npc.temporaryNpc.status, 'active');
   assert.equal(npc.temporaryNpc.remainingTurns, 5);
   assert.deepEqual(npc.location,result.location);
-  const departed=validateAndApply(output({world:{location:state.world.location},spatialChanges:[]}),{...state,world:result},{...intent,visible_character_ids:['char-a',npc.id]},'story-1');
+  const returnToLab=output({world:{location:state.world.location},spatialChanges:[]});
+  const departure=validateAndApply(returnToLab,{...state,world:result},{...intent,action:'我回到实验室',visible_character_ids:['char-a',npc.id]},'story-1');
+  assert.equal(departure.characters.find(c=>c.id===npc.id).temporaryNpc.remainingTurns,5);
+  let departed=departure;
+  for(let turn=0;turn<5;turn++){
+    departed=validateAndApply(output({world:{},spatialChanges:[]}),{...state,world:departed},
+      {...intent,action:'我整理房间',visible_character_ids:['char-a']},'story-1');
+  }
   assert.ok(!departed.characters.some(c=>c.id===npc.id));
   const past=departed.messages.find(m=>m.retired_speaker_id===npc.id);
   assert.equal(past.display_name,'林店员');
@@ -412,9 +458,9 @@ test('temporary NPCs reuse an unambiguous name for new details, without duplicat
 test('walk-on cast supports sparse updates and pinning, then leaves both prompt and scene on expiry',()=>{
   const {state,intent}=fixture();
   intent.action='请路人指路';
-  const run=npcChanges=>{
-    intent.visible_character_ids=state.world.characters.map(c=>c.id);
-    state.world=validateAndApply(output({world:{},spatialChanges:[],npcChanges}),state,intent,'story-1');
+  const run=(npcChanges,fields={})=>{
+    intent.visible_character_ids=state.world.characters.filter(c=>c.present!==false).map(c=>c.id);
+    state.world=validateAndApply(output({world:{},spatialChanges:[],npcChanges,...fields}),state,intent,'story-1');
   };
   const context=()=>buildStoryContext({world:state.world,cursor:state.cursor,visibleCharacters:state.world.characters}).context;
   run([{op:'create',name:'老王',behavior:'抬手',expression:'微笑',evidence:{action_quote:'请路人'}}]);
@@ -430,7 +476,17 @@ test('walk-on cast supports sparse updates and pinning, then leaves both prompt 
   assert.equal(context().characters.find(c=>c.id===id).fixed.appearance,'面容清秀');
   assert.equal(context().scene_npcs,undefined);
   state.world.characters.at(-1).temporaryNpc.pinned=false;
+  intent.action='我接着问怎么走。';
+  for(let i=0;i<7;i++)run([{op:'dismiss',id}],{replies:[{id,text:'沿这条路就能到。'}],spatialChanges:[{character_id:id,action:'none'}]});
+  assert.equal(context().scene_npcs[0].id,id);
+  assert.equal(state.world.characters.at(-1).temporaryNpc.remainingTurns,5);
+  intent.action='我向前走去。';
+  run([],{spatialChanges:[{character_id:id,action:'none'}]});
+  assert.equal(state.world.characters.at(-1).temporaryNpc.remainingTurns,5);
+  assert.equal(context().scene_npcs,undefined);
   for(let i=0;i<4;i++)run([]);
+  assert.equal(state.world.characters.at(-1).temporaryNpc.remainingTurns,1);
+  run([]);
   assert.equal(state.world.characters.length,1);
   assert.equal(context().scene_npcs,undefined);
 });
@@ -607,4 +663,91 @@ test('dialogue alternates in authored order and a non-arriving character cannot 
   assert.deepEqual(spoken(intent),['你来吗？','马上。','好。']);
   state.world.characters[0].location={locationId:'loc-station',path:['Station','Platform']};
   assert.deepEqual(spoken({...intent,arrival_character_ids:['char-a'],participating_character_ids:['b']}),['马上。']);
+});
+
+test('walk-ons keep sparse clothes and poses, distinguish explicit removal from unknown and respect locks',()=>{
+  const {state,intent}=fixture();
+  state.world.character_policy='rumu-runtime-v2';
+  intent.action='我在实验室请值班员换好鞋袜再进门。';
+  const run=(npcChanges,characterChanges=[])=>{
+    intent.visible_character_ids=state.world.characters.map(c=>c.id);
+    intent.turn_id='wear-'+state.world.turn;
+    state.world=validateAndApply(output({world:{},spatialChanges:[],npcChanges,characterChanges}),state,intent,'walk-on-wardrobe');
+  };
+  const view=()=>buildStoryContext({world:state.world,cursor:state.cursor,visibleCharacters:state.world.characters}).context;
+  const evidence={action_quote:'值班员'};
+  run([{op:'create',name:'值班员',alias:'npc_clerk',pose:{lower:'坐在矮凳上'},clothing:{socks:'过踝棉袜',shoes:'皮鞋'},evidence}]);
+  const id=state.world.characters.at(-1).id;
+  assert.deepEqual(view().scene_npcs[0].clothing,{socks:'过踝棉袜',shoes:'皮鞋'});
+  assert.deepEqual(view().scene_npcs[0].pose,{lower:'坐在矮凳上'});
+  run([{op:'update',id,clothing:{socks:'无',shoes:null},pose:{lower:'站起'},evidence}]);
+  assert.deepEqual(state.world.characters.at(-1).variable.clothing,{socks:'',shoes:''});
+  assert.deepEqual(view().scene_npcs[0].clothing,{socks:'无',shoes:'无'});
+  assert.equal(view().scene_npcs[0].pose.lower,'站起');
+  run([]);
+  assert.deepEqual(view().scene_npcs[0].clothing,{socks:'无',shoes:'无'});
+  const actor=state.world.characters.at(-1);
+  ((actor.extra??={}).chuanshu??={}).field_locks={'variable.clothing.shoes':{locked:true,origin:'user'}};
+  run([{op:'update',id,variable:{clothing:{shoes:'布鞋',socks:'过踝棉袜'}},evidence}]);
+  assert.deepEqual(view().scene_npcs[0].clothing,{socks:'过踝棉袜',shoes:'无'});
+  run([],[{id,variable:{clothing:{socks:null}}}]);
+  assert.deepEqual(view().scene_npcs[0].clothing,{socks:'无',shoes:'无'});
+  state.world.characters.at(-1).temporaryNpc.pinned=true;
+  const pinned=view().characters.find(c=>c.id===id);
+  assert.equal(pinned.temporaryNpc,true);
+  assert.deepEqual(pinned.variable.clothing,{socks:'无',shoes:'无'});
+});
+
+test('only the outgoing view marks removed items for player and roster without altering legacy text',()=>{
+  const {state}=fixture(),world=state.world,actor=world.characters[0];
+  world.character_policy='rumu-runtime-v2';
+  world.player.clothing={outerwear:'',shoes:'帆布鞋'};
+  actor.variable.clothing={other:null,socks:'',top:'无袖衫'};
+  const view=()=>buildStoryContext({world,cursor:state.cursor,visibleCharacters:world.characters}).context;
+  assert.deepEqual(view().player.clothing,{outerwear:'无',shoes:'帆布鞋'});
+  assert.deepEqual(view().characters[0].variable.clothing,{other:'无',socks:'无',top:'无袖衫'});
+  assert.equal(actor.variable.clothing.socks,'');
+  assert.equal(world.player.clothing.outerwear,'');
+  actor.variable.clothing='白衬衫配西裤';
+  assert.equal(view().characters[0].variable.clothing,'白衬衫配西裤');
+});
+
+test('旧表情兼容、中文优先，清空值与锁定保留，临时角色适用同一规则',async()=>{
+  const {describeExpression}=await import('../../shared/domain/character-profile-contract.mjs');
+  const {activeCharacterForPrompt}=await import('../../server/services/story-context.mjs');
+  const examples={varied:'神色几经变化',hungry:'面露饥色',sigh:'轻轻叹了口气',happy:'眉眼带笑',worried:'眉间透着担忧',
+    angry:'面露怒色',neutral:'神色平静',surprised:'面露惊讶',sad:'神色黯然'};
+  for(const [tag,zh] of Object.entries(examples)){
+    const temporary=Object.freeze({expression:tag,expressionKey:tag});
+    assert.equal(describeExpression({expression:' ['+tag.toUpperCase()+'] '}),zh);
+    assert.equal(describeExpression({expressionKey:tag}),zh);
+    assert.deepEqual(activeCharacterForPrompt({temporary}).temporary,{expression:zh});
+    assert.equal(temporary.expression,tag);
+    const {state,intent}=fixture();
+    const result=validateAndApply(output({characterChanges:[{id:'char-a',temporary}]}),state,intent,'story-1');
+    assert.equal(result.characters[0].temporary.expression,zh);
+  }
+  assert.equal(describeExpression({expression:'',expressionKey:'neutral'}),'');
+  assert.equal(describeExpression({expression:'happy',expressionKey:'笑得眯起了眼睛'}),'笑得眯起了眼睛');
+  assert.equal(describeExpression({expression:'[happy] 笑得眯起了眼睛',expressionKey:'sad'}),'笑得眯起了眼睛');
+  assert.equal(describeExpression({expression:'盯着 VIP 的标志，眉头微皱',expressionKey:'happy'}),'盯着 VIP 的标志，眉头微皱');
+  for(const [patch,locked,expected] of [
+    [{expression:'happy'},false,'眉眼带笑'],
+    [{temporary:{expressionKey:'sigh'}},false,'轻轻叹了口气'],
+    [{temporary:{expression:'happy'}},true,'正眯眼看车票'],
+    [{temporary:{expression:'obscure_mood'}},false,'正眯眼看车票'],
+    [{temporary:{expression:''}},false,'']
+  ]){
+    const {state,intent}=fixture();
+    state.world.characters[0].temporary.expression='正眯眼看车票';
+    if(locked)state.world.characters[0].extra={chuanshu:{field_locks:{'temporary.expression':{locked:true,origin:'user'}}}};
+    const result=validateAndApply(output({characterChanges:[{id:'char-a',...patch}]}),state,intent,'story-1');
+    assert.equal(result.characters[0].temporary.expression,expected);
+  }
+  const {state,intent}=fixture();
+  intent.action='我向值班员问路。';
+  const npcChanges=[{op:'create',alias:'npc_clerk',name:'值班员',expression:'hungry',evidence:{action_quote:'值班员'}}];
+  const world=validateAndApply(output({world:{},spatialChanges:[],npcChanges}),state,intent,'story-1');
+  const npc=world.characters.find(c=>c.temporaryNpc);
+  assert.equal(npc.temporary.expression,'面露饥色');
 });

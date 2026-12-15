@@ -340,6 +340,7 @@ export class JobQueue {
         ...(Number.isInteger(error.status) ? { http_status:error.status } : {}),
         ...(typeof error.details?.category === 'string' ? { category:error.details.category.slice(0,100) } : {}),
         ...(Number.isInteger(error.details?.upstream_http_status) ? { upstream_http_status:error.details.upstream_http_status } : {}),
+        ...(job.kind==='generation' && error.details?.source_coverage ? {source_coverage:error.details.source_coverage}:{}),
         ...(Array.isArray(error.details?.diagnostics) ? { diagnostics: error.details.diagnostics } : {}),
         ...timing
       };

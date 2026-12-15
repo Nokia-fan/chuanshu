@@ -11,6 +11,29 @@ test('isChapterHeading recognizes standard, zhengwen prefixed, and xuzhang headi
   assert.equal(isChapterHeading('普通段落'), false);
 });
 
+test('prequel and main chapters retain their own numbering, titles and source order', () => {
+  const titles = ['前传 第一章 风起', '前传：第二章雨落', '前传·第三回 归途', '正文 第1章 新篇', '第２章 再会'];
+  const bodies = ['甲。', '乙。', '丙。', '丁。', '戊。'];
+  const text = titles.flatMap((title, index) => [title, bodies[index]]).join('\r\n');
+  const chapters = sliceDocumentChapters(text);
+  assert.deepEqual(chapters.map(c => c.title), titles);
+  assert.deepEqual(chapters.map(c => c.text), bodies);
+  assert.equal(isChapterHeading('前传第一章讲的是旧事'), false);
+  assert.equal(isChapterHeading('前传第二章中写道'), false);
+  assert.equal(isChapterHeading('读到前传 第三章 时，他停了下来。'), false);
+  assert.equal(isChapterHeading('前传'), false);
+});
+
+test('joined titles corroborate each other across Chinese and full-width ordinals, not prose references', () => {
+  const text = ['第一章风起', '甲', '第二章雨落', '乙', '第九章初见', '丙', '第十章重逢', '丁',
+    '第十一章归途', '戊', '第１２章到家', '己', '第十三章讲的是当天的事', '前传第十四章的情节很短。'].join('\n');
+  const chapters = sliceDocumentChapters(text);
+  assert.deepEqual(chapters.map(c => c.title), ['第一章风起', '第二章雨落', '第九章初见', '第十章重逢', '第十一章归途', '第１２章到家']);
+  assert.equal(chapters.at(-1).text, '己 第十三章讲的是当天的事 前传第十四章的情节很短。');
+  assert.equal(sliceDocumentChapters('第一章风起\n甲\n第三章雨落\n乙')[0].title, '全文');
+  assert.equal(isChapterHeading('第一章风起'), false);
+});
+
 test('sliceDocumentChapters detects prefix duplicate chapters without dropping content', () => {
   const text = [
     '第1章 死亡降临',

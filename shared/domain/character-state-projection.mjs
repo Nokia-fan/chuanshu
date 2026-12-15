@@ -1,3 +1,4 @@
+import { memoryKnownFrom } from './story-memory-visibility.mjs';
 import {
   CHARACTER_STATE_FIELDS,
   isCharacterStateArrayPath,
@@ -26,7 +27,10 @@ function compareCoordinate(left = {}, right = {}) {
 function coordinateVisible(coordinate, cursor, expectedRevision) {
   if (!coordinate || typeof coordinate !== 'object') return null;
   const revision = coordinate.document_revision ?? coordinate.source_revision;
-  if (expectedRevision && revision && revision !== expectedRevision) return false;
+  if (expectedRevision && revision && revision !== expectedRevision) {
+    if (!Object.hasOwn(cursor.other_books || {},revision)) return false;
+    cursor=cursor.other_books[revision];
+  }
   const result = compareCoordinate(coordinate, {
     chapter_index: cursor.chapter_index,
     active_end: cursor.active_end ?? cursor.source_offset ?? cursor.next_offset ?? 0
@@ -38,7 +42,9 @@ function observationVisibility(observation, cursor, { sourceRevision, branchId }
   if (!observation || typeof observation !== 'object') return null;
   if (observation.branch_id && branchId && observation.branch_id !== branchId) return false;
   if (observation.branch_id && !branchId) return null;
-  return coordinateVisible(observation.known_from, cursor, sourceRevision);
+  const point = observation.field === 'variable.memories' || (!observation.field && observation.turn_id)
+    ? memoryKnownFrom(observation, cursor) : observation.known_from;
+  return coordinateVisible(point, cursor, sourceRevision);
 }
 
 function evidenceVisible(claim, cursor, sourceRevision) {
@@ -85,7 +91,9 @@ function observationFor(observations, path, cursor, context, itemId = null) {
   if (!matches.length) return null;
   const visible = matches.map((item) => ({ item, visible: observationVisibility(item, cursor, context) }));
   const eligible = visible.filter((entry) => entry.visible === true);
-  eligible.sort((left, right) => (compareCoordinate(left.item.known_from, right.item.known_from) ?? 0));
+  // Coordinates in different books have no ordering. Applied observations
+  // are appended in story order, including later edits on returning to a book.
+  if (!cursor.other_books) eligible.sort((left, right) => (compareCoordinate(left.item.known_from, right.item.known_from) ?? 0));
   if (eligible.length) return { observation: eligible.at(-1).item, status: 'observed', future: visible.some((entry) => entry.visible === false) };
   if (visible.some((entry) => entry.visible === false)) return { observation: null, status: 'future' };
   return { observation: null, status: 'legacy_unverified' };
@@ -164,7 +172,7 @@ function projectArray(character, path, cursor, context, observations) {
       if (visible === null) legacyHidden = true;
     } else if (path === 'variable.memories' && item?.source === 'original' && item.id && item.document_revision && item.evidence?.length) {
       // A character remembers their own past even if the book explains it much later.
-      visibility = !context.sourceRevision || item.document_revision === context.sourceRevision;
+      visibility = !context.sourceRevision || item.document_revision === context.sourceRevision || Object.hasOwn(cursor.other_books || {},item.document_revision);
     } else if (context.audience === 'author_library' || (path === 'variable.memories' && item?.source === 'manual' && item.id)) {
       visibility = true;
     } else {
@@ -268,7 +276,7 @@ export function resolveCharacterView(character, cursor, options = {}) {
   fixed.name = name;
   if (Object.hasOwn(variable, 'clothing')) {
     const clothing = inspectCharacterClothing(variable.clothing);
-    if (clothing.valid && clothing.format === 'layered') variable.clothing = clothing.layers;
+    if (!character.temporaryNpc && clothing.valid && clothing.format === 'layered') variable.clothing = clothing.layers;
   }
 
   const knownIds = options.knownCharacterIds || [];

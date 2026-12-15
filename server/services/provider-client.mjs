@@ -9,6 +9,14 @@ const safeError = (status, payload = {}) => {
   if (/HTTP\s*403\b/i.test(message) && /account|11140/i.test(message)) {
     return new HttpError(502, 'provider_account_rejected', '当前 AI 网关的上游服务拒绝了账号请求（HTTP 403）。请检查此连接的账户状态或权限；本次没有返回生成结果。', { retryable: false, upstream_http_status: status, nested_http_status: 403 });
   }
+  const code=String(payload.error?.code || payload.error?.type || payload.code || '');
+  if ([400,413,422].includes(status) && (status===413 ||
+      /context_length_exceeded|context_window_exceeded|prompt_too_long|input_too_long|maximum context length|exceeds? (?:the )?(?:model.s )?(?:context|input token)|(?:context|input|prompt) (?:length |size )?(?:is )?too (?:long|large)|上下文.{0,12}(?:超出|超过|过长)/i.test(code+' '+message))) {
+    const match=message.match(/(?:maximum context length|context window|maximum input length)(?:\s+is|\s+of|:)?\s*([0-9][0-9,]*)\s*tokens/i);
+    const limit=Number(match?.[1]?.replaceAll(',',''));
+    return new HttpError(422,'provider_context_length_exceeded','模型明确拒绝了过长的输入。请核对上下文与输出上限。',{
+      upstream_http_status:status,retryable:false,...(Number.isSafeInteger(limit)&&limit>0?{context_window:limit}:{})});
+  }
   const retryable = status === 429 || status >= 500;
   return new HttpError(502, retryable ? 'provider_retryable_error' : 'provider_request_rejected', `AI 服务返回 HTTP ${status}。`, { retryable, upstream_http_status: status });
 };

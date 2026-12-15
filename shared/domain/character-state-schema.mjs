@@ -28,6 +28,26 @@ export const CHARACTER_CLOTHING_LAYER_LABELS = Object.freeze({
   other: '其他'
 });
 
+export const PLAYER_FIELD_CHARACTER_PATHS = Object.freeze({
+  name: 'fixed.name',
+  role: 'fixed.role',
+  background: 'fixed.background',
+  behavior: 'temporary.behavior',
+  'pose.upper': 'temporary.pose.upper',
+  'pose.lower': 'temporary.pose.lower',
+  ...Object.fromEntries(CHARACTER_CLOTHING_LAYERS.map(layer => [`clothing.${layer}`, `variable.clothing.${layer}`]))
+});
+
+export function playerLockedFields(player, character) {
+  const locks = character?.extra?.chuanshu?.field_locks;
+  const fields = Object.entries(PLAYER_FIELD_CHARACTER_PATHS)
+    .filter(([field, path]) => character ? locks?.[path]?.locked === true : player?.field_locks?.[field] === true)
+    .map(([field]) => field);
+  // The current situation belongs to this player, even while playing a roster character.
+  if (player?.field_locks?.situation === true) fields.push('situation');
+  return fields;
+}
+
 export const MAX_CHARACTER_CLOTHING_LAYER_CODEPOINTS = 400;
 
 export const CHARACTER_STATE_ARRAY_PATHS = Object.freeze([

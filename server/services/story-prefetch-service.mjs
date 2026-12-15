@@ -108,12 +108,12 @@ export class StoryPrefetchService {
     return { job_id: job.id, status: job.status, request_id: requestId, lookahead_rounds: lookahead };
   }
 
-  async lookaheadForTurn(ownerId, story, currentWindow, lookaheadRounds = 2, {authorView = false} = {}) {
+  async lookaheadForTurn(ownerId, story, currentWindow, lookaheadRounds = 2, {authorView = false, maxChars = DEFAULT_PREVIEW_CHARS} = {}) {
     const range = currentWindow?.consumption_range;
     if (!range?.chapter_id || !currentWindow?.text) return [];
     if (Number(lookaheadRounds) === 0) return [];
     // Author preview has its own budget. It never determines a turn boundary.
-    let remaining = DEFAULT_PREVIEW_CHARS;
+    let remaining = maxChars;
     const result = [];
     for (let index = Number(range.chapter_index); remaining > 0; index++) {
       const row = await this.db.get('SELECT * FROM chapters WHERE document_id=? AND source_revision=? AND chapter_index=?',

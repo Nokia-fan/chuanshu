@@ -2,6 +2,25 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {startBrowserTestRuntime,completeSyntheticCharacterCandidate} from '../browser/fixtures/browser-runtime.mjs';
 
+test('repeat imports reuse the same work across sources and report a full disk',async t=>{
+  const {runtime:r,baseUrl,cleanup}=await startBrowserTestRuntime();
+  t.after(cleanup);
+  const owner=r.ownerId;
+  const workspace=await r.library.createWorkspace(owner,{name:'作品导入'});
+  const title='导入测试',text='第一章 雨后\n旅人走过石桥。';
+  const post=source=>fetch(baseUrl+'/api/v1/documents/imports',{method:'POST',headers:{origin:baseUrl,'content-type':'application/json'},body:JSON.stringify({workspace_id:workspace.id,title,text,source})});
+  const responses=await Promise.all([post('首次来源.txt'),post('另一个同文文件.txt')]);
+  for(const response of responses)assert.ok(response.ok,response.status);
+  const results=await Promise.all(responses.map(response=>response.json()));
+  assert.equal(results[0].document.id,results[1].document.id);
+  assert.deepEqual(results.map(item=>item.reused).sort(),[false,true]);
+  assert.equal((await r.library.listDocuments(owner,workspace.id)).length,1);
+  r.documents.importText=async()=>{throw Object.assign(new Error('database or disk is full'),{code:'ERR_SQLITE_ERROR'});};
+  const full=await post('容量测试.txt');
+  assert.equal(full.status,507);
+  assert.equal((await full.json()).error.code,'storage_full');
+});
+
 test('workspace libraries create independent instances and moving one preserves templates, peers and history',async t=>{
   const ctx=await startBrowserTestRuntime();
   t.after(()=>ctx.cleanup());
@@ -12,6 +31,7 @@ test('workspace libraries create independent instances and moving one preserves 
   const a=await doc(ws,'南街'),b=await doc(ws,'北街'),c=await doc(other,'西街');
   const candidate=completeSyntheticCharacterCandidate().candidates[0];
   candidate.workspace_id=ws.id;
+  candidate.character.temporary.location={path:['北街','邮局']};
   await r.db.run('INSERT INTO generation_candidates(id,owner_id,document_id,source_revision,request_hash,status,data_json,created_at) VALUES(?,?,?,?,?,?,?,?)',['candidate-b',owner,b.id,b.source_revision,'synthetic','ready',JSON.stringify(candidate),new Date().toISOString()]);
   const call=async (path,body,status=200)=>{
     const res=await fetch(ctx.baseUrl+'/api/v1/'+path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json',Origin:ctx.baseUrl},body:body&&JSON.stringify(body)});
@@ -31,6 +51,9 @@ test('workspace libraries create independent instances and moving one preserves 
   await add(empty,{...role,data_hash:'stale'},409);
   const first=await add(empty,role);
   assert.deepEqual(first.state.world.characters[0].fixed,candidate.character.fixed);
+  assert.deepEqual(first.state.world.characters[0].location.path,['北街','邮局']);
+  assert.deepEqual(first.state.world.player.location.path,empty.state.world.player.location.path);
+  assert.equal(first.state.world.characters[0].sceneParticipation.mode,'none');
   await add(first,role,409);
   const template=await r.cards.saveTemplate(owner,{name:'旅人模板',workspace_id:ws.id,data:candidate.character});
   const templateRef={kind:'template',id:template.id,revision:template.current_revision};
@@ -55,9 +78,64 @@ test('workspace libraries create independent instances and moving one preserves 
   assert.equal(after.state.world.messages.at(-1).speaker_id,char.id);
   assert.deepEqual((await r.stories.get(owner,peer.id)).state.world.characters,peer.state.world.characters);
   assert.deepEqual(await r.cards.getTemplate(owner,template.id),template);
-  const readded=(await add(after,templateRef)).state.world.characters[0];
+  const undo=async story=>{
+    const live=await r.stories.get(owner,story.id);
+    return call('stories/'+live.id+'/undo',{base_revision:live.revision,branch_id:live.current_branch_id,scope:'step',request_id:'undo-'+live.revision});
+  };
+  const redo=async story=>{
+    const live=await r.stories.get(owner,story.id);
+    await call('stories/'+live.id+'/redo',{base_revision:live.revision,branch_id:live.current_branch_id,request_id:'redo-'+live.revision});
+    return r.stories.get(owner,live.id);
+  };
+  assert.deepEqual((await undo(first)).state.world.characters,[]);
+  assert.deepEqual((await redo(first)).state.world.characters,first.state.world.characters);
+  assert.equal(after.undo_action,'transfer');
+  const reversed=await undo(target);
+  assert.equal(reversed.state.world.characters.length,0);
+  const restoredSource=await r.stories.get(owner,source.id);
+  assert.deepEqual(restoredSource.state.world.characters,prepared.state.world.characters);
+  assert.equal(restoredSource.can_redo_turn,true);
+  assert.deepEqual((await redo(source)).state.world.characters,[]);
+  assert.deepEqual((await r.stories.get(owner,target.id)).state.world.characters,[moved]);
+  const change=await r.stories.edit(owner,source.id,{base_revision:(await r.stories.get(owner,source.id)).revision,target:'player',patch:{behavior:'修灯'}});
+  const stillMoved=await r.stories.get(owner,target.id);
+  const blocked=await call('stories/'+target.id+'/undo',{base_revision:stillMoved.revision},409);
+  assert.equal(blocked.error.code,'undo_transfer_conflict');
+  assert.equal((await r.stories.get(owner,target.id)).revision,stillMoved.revision);
+  assert.equal((await r.stories.get(owner,source.id)).revision,change.revision);
+  await undo(change);
+  await undo(source);
+  assert.deepEqual((await r.stories.get(owner,source.id)).state.world.characters,prepared.state.world.characters);
+  assert.deepEqual((await redo(target)).state.world.characters,[moved]);
+  assert.deepEqual((await r.cards.getTemplate(owner,template.id)),template);
+  assert.deepEqual((await r.stories.get(owner,peer.id)).state.world.characters,peer.state.world.characters);
+  const readded=(await add(await r.stories.get(owner,source.id),templateRef)).state.world.characters[0];
   assert.notEqual(readded.id,char.id);
   assert.equal(readded.variable.relationship.trust,0);
   assert.deepEqual(readded.variable.memories,[]);
   assert.equal((await list(ws))[0].data_hash,row.data_hash);
+});
+
+test('a role without a location gets a separate, reachable scene',async t=>{
+  const {runtime:r,cleanup}=await startBrowserTestRuntime();
+  t.after(cleanup);
+  const owner=r.ownerId;
+  const workspace=await r.library.createWorkspace(owner,{name:'独立场景'});
+  const {document}=await r.documents.importText(owner,workspace.id,{title:'旅途',text:'第一章 门前\n旅人拾起行李。'});
+  const data=completeSyntheticCharacterCandidate().candidates[0].character;
+  delete data.location;
+  delete data.temporary.location;
+  delete data.variable.residentLocation;
+  const template=await r.cards.saveTemplate(owner,{name:'新旅人',workspace_id:workspace.id,data});
+  let story=await r.stories.create(owner,{workspace_id:workspace.id,document_id:document.id,
+    world:{location:{path:['站台']},locationRegistry:[{id:'station',name:'站台'}]},
+    workspace_roles:[{kind:'template',id:template.id,revision:template.current_revision}]});
+  const role=story.state.world.characters[0];
+  assert.deepEqual(story.state.world.location.path,['站台']);
+  assert.deepEqual(role.location.path,[`${role.fixed.name}所在处`]);
+  assert.equal(role.sceneParticipation.mode,'none');
+  assert.equal(role.location.description,'');
+  story=await r.stories.edit(owner,story.id,{base_revision:story.revision,target:'world',patch:{location:role.location}});
+  assert.deepEqual(story.state.world.player.location.path,role.location.path);
+  assert.equal(story.state.world.characters[0].sceneParticipation.mode,'local');
 });

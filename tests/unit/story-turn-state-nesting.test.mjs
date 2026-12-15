@@ -1,6 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeTurnState } from '../../shared/domain/story-turn-state.mjs';
+import { characterClothingSummary } from '../../public/character-roster.mjs';
+import { inspectCharacterClothing } from '../../shared/domain/character-state-schema.mjs';
+
+test('runtime removal clears only specified clothing layers and the roster omits them', () => {
+  const input = {
+    player: { clothing: { outerwear: null, other: '未佩戴' } },
+    characterChanges: [{ id: 'guest', variable: { clothing: { outerwear: '已脱下', top: '无袖衫' } } }]
+  };
+  const output = normalizeTurnState(input, { runtime: true });
+  assert.deepEqual(output.player.clothing, { outerwear: '', other: '' });
+  const clothing = output.characterChanges[0].variable.clothing;
+  assert.deepEqual(clothing, { outerwear: '', top: '无袖衫' });
+  const summary = characterClothingSummary(inspectCharacterClothing(clothing));
+  assert.match(summary.text, /无袖衫/u);
+  assert.doesNotMatch(summary.text, /外套|已脱下/u);
+  assert.deepEqual(normalizeTurnState(input), input);
+});
 
 test('moves a valid temporary.variable object into the top-level variable group', () => {
   const output = {

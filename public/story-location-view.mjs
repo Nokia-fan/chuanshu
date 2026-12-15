@@ -1,6 +1,6 @@
 import { characterLocation, canonicalStoryLocation, locationLabel } from './domain/story-location-state.mjs';
 import { getCalendarInfo, sameScene } from './domain/world-runtime.mjs';
-import { formatWorldStoryTime } from './domain/story-time.mjs';
+import { snapshotStoryTime } from './domain/story-time.mjs';
 
 const instances = new WeakMap();
 
@@ -86,15 +86,22 @@ export function renderStoryLocationBar(container, { world = {} } = {}) {
   removePriorInstance(container, document);
 
   const registry = Array.isArray(world.locationRegistry) ? world.locationRegistry : [];
-  const storyTime = formatWorldStoryTime(world);
+  const time = snapshotStoryTime(world);
+  const date = time.label.match(/^(\d{4})年(\d{1,2})月(\d{1,2})日/u)
+    || time.time.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/u);
+  const clock = time.label.match(/(?:^|\D)(\d{1,2}:\d{2})(?!\d)/u)?.[1];
+  const compactTime = date ? [`${date[1]}/${Number(date[2])}/${Number(date[3])}`, clock].filter(Boolean).join(' ') : time.label;
   const count = sameSceneCount(world, registry);
   const root = makeElement(document, 'div', 'story-location-bar');
   root.setAttribute('aria-label', '故事时间与当前位置');
 
   const timeBlock = makeElement(document, 'div', 'story-location-time-block');
+  timeBlock.title = time.label;
+  timeBlock.setAttribute('aria-label', `故事时间：${time.label}`);
   timeBlock.append(
     makeElement(document, 'span', 'story-location-caption', '故事时间'),
-    makeElement(document, 'strong', 'story-location-time-value', storyTime)
+    makeElement(document, 'strong', 'story-location-time-value', time.label),
+    makeElement(document, 'strong', 'story-location-time-compact', compactTime)
   );
 
   const canonical = canonicalStoryLocation(world.location, registry);

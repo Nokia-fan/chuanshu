@@ -35,3 +35,6 @@ coverage/
 .DS_Store
 Thumbs.db
 *.import
+
+# Windows release runtime (distributed separately with its own license)
+/runtime/

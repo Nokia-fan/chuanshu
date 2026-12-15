@@ -1,0 +1,151 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {pathToFileURL} from 'node:url';
+import {join} from 'node:path';
+import {coverageFixture,autoReply,groupNames,candidate} from './fixtures/coverage-runtime.mjs';
+
+const out=process.env.CHUANSHU_TEST_EVIDENCE_DIR;
+const android='Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/132.0.0.0 Mobile Safari/537.36';
+async function flow(t,width,height,{small=false,interrupted=false}={}) {
+  const ctx=await coverageFixture({story:true,respond:(p,i)=>{
+    if(interrupted && i===2)return {finish_reason:'length',facts:[]};
+    if(p.task==='complete_character_instances')return {candidates:p.target_names.map(n=>candidate(n,n==='阿青'))};
+    return autoReply(p);
+  }});
+  let browser;
+  t.after(async()=>{try{await browser?.close();}finally{await ctx.cleanup();}});
+  const engine=process.env.CHUANSHU_TEST_BROWSER==='webkit'?'webkit':'chromium';
+  const engines=await import(pathToFileURL(process.env.CHUANSHU_TEST_PLAYWRIGHT_MODULE).href);
+  browser=await engines[engine].launch({headless:true,...(engine==='chromium'?{executablePath:process.env.CHUANSHU_TEST_CHROMIUM_EXECUTABLE}:{})});
+  const mobile=width<=860;
+  const page=await browser.newPage({viewport:{width,height},isMobile:mobile,hasTouch:mobile,...(mobile?{userAgent:android}:{})});
+  page.setDefaultTimeout(9000);
+  const errors=[],posts=[],creations=[];
+  page.on('request',req=>{if(req.method()==='POST'&&req.url().endsWith('/api/v1/stories'))creations.push(req.postDataJSON());});
+  page.on('pageerror',e=>errors.push(e.message));
+  page.on('request',req=>{if(req.method()==='POST' && req.url().endsWith('/generation-jobs'))posts.push(req.postDataJSON());});
+  const at=selector=>page.locator(selector);
+  const button=(panel,name)=>panel.getByRole('button',{name,exact:true});
+  const shot=async key=>{if(out)await page.screenshot({path:join(out,'web-'+width+'-'+key+'.png')});};
+  const fits=async selector=>{
+    const extra=await at(selector).evaluate(el=>Math.max(0,el.scrollWidth-el.clientWidth,el.getBoundingClientRect().right-innerWidth));
+    assert.ok(extra<3,selector+' horizontal overflow '+extra);
+  };
+  try{
+    await page.goto(ctx.baseUrl);
+    await page.waitForFunction(()=>document.querySelector('#story-title')?.textContent==='等雨停');
+    if(await at('#toggle-sidebar').isVisible())await at('#toggle-sidebar').click();
+    await at('#sidebar-new-story').click();
+    await at('#story-create-card').waitFor({state:'visible'});
+    await page.waitForFunction(()=>document.querySelector('#story-start-chapter').options.length===24);
+    await at('#story-step-mode').selectOption('paragraphs');
+    assert.ok(await at('#story-step-paragraphs').isVisible());
+    await at('#story-step-mode').selectOption('chars');
+    assert.ok(await at('#story-window-size').isVisible());
+    await at('#story-step-mode').selectOption('codepoints');
+    assert.equal(await at('#story-step-paragraphs').isVisible(),false);
+    assert.equal(await at('#story-window-size').isVisible(),false);
+    await at('#story-initial-model-window').fill('1777');
+    await page.waitForFunction(()=>document.querySelector('#left-panel').getBoundingClientRect().right<1 || window.innerWidth>1000);
+    await shot('create');await fits('#story-create-card');
+    await at('#prestory-open-character-generation').click();
+    await at('#generation-target-names').fill(groupNames.slice(0,4).join('、'));
+    await at('#generation-terms').fill('阿青');
+    for (const side of ['left','right'])await at('#generation-'+side).fill('20000');
+    if(small)await at('#generation-context-window').fill('8192');
+    assert.equal(await at('#generation-candidate-limit').inputValue(),'4');
+    await shot('form');await fits('#character-generation-dialog');
+    await at('#preview-generation-scope').click();
+    await at('#generation-scope-summary-text').filter({hasText:'39,424'}).waitFor();
+    assert.equal(ctx.calls.length,0);
+    await at('#generation-right').fill('19999');
+    assert.equal(await at('#generation-scope-preview').isVisible(),false);
+    await at('#generation-right').fill('20000');
+    await at('#start-character-generation').click();
+    if(interrupted){
+      await at('#generation-status').filter({hasText:/截断.*原文覆盖率/}).waitFor();
+      assert.doesNotMatch(await at('#generation-status').innerText(),/100%/);
+      assert.equal(ctx.calls.length,2);
+      await button(at('#generation-candidates .generation-recent'),'重试未完成的提取').waitFor();
+      await shot('failure');
+      await button(at('#generation-candidates .generation-recent'),'重试未完成的提取').click();
+      await page.waitForFunction(()=>document.querySelector('#generation-candidates .generation-source-coverage progress')?.value===39424);
+    }
+    const covered=at('#generation-candidates .generation-source-coverage').first();
+    await covered.waitFor();
+    assert.match(await covered.innerText(),/39,424 \/ 39,424/);
+    assert.match(await covered.innerText(),small?/分批提取/:/一次发送/);
+    assert.equal(posts.length,1);
+    assert.equal(posts[0].context_window,small?8192:undefined);
+    assert.equal(ctx.calls.filter(c=>c.payload.task==='complete_character_instances').length,1);
+    if(!small)assert.equal(ctx.calls.length,1);
+    if(interrupted)assert.equal(ctx.calls.length,8);
+    await covered.scrollIntoViewIfNeeded();await shot('success');
+    const toolbar=at('#generation-candidates .generation-candidates-toolbar').first();
+    await toolbar.getByRole('button',{name:/展开候选/}).click();
+    const first=at('#generation-candidates .generation-candidate').first();
+    await button(first,'补充式生成').click();
+    await at('#card-revision-title').waitFor({state:'visible'});
+    await page.keyboard.press('Escape');
+    await toolbar.getByRole('button',{name:/打开候选仓库/}).click();
+    const depot=at('#candidate-depot-dialog');
+    await at('#depot-search-input').fill('阿青');
+    const card=depot.locator('.depot-candidate-card').first();
+    await button(card,'预览完整资料').waitFor();
+    assert.match(await card.innerText(),/覆盖 100%/);
+    assert.ok(await card.locator('.depot-card-actions button').evaluateAll(els=>els.every(el=>el.clientWidth>=92 && el.scrollWidth<=el.clientWidth+1 && el.clientHeight<65)));
+    await shot('depot');await fits('#candidate-depot-dialog');await fits('#depot-candidates-list');
+    await button(card,'预览完整资料').click();
+    const content=at('#generation-candidate-evidence-content');
+    assert.match(await content.innerText(),/再见白鹭/);
+    assert.match(await content.innerText(),/曾救过一只白鹭/);
+    assert.doesNotMatch(await content.innerText(),/开场白|citation_ids|chapter_id/);
+    await shot('preview');await fits('#generation-candidate-evidence-dialog');
+    await page.keyboard.press('Escape');
+    await button(card,'修改式生成').click();
+    await at('#card-revision-title').waitFor({state:'visible'});
+    await page.keyboard.press('Escape');
+    await button(card,'选入新故事').click();
+    await at('#depot-filter-select').selectOption('applied');
+    await button(card,'✓ 已选入新故事').waitFor();
+    await at('[data-close-dialog="candidate-depot-dialog"]').click();
+    await at('[data-close-dialog="character-generation-dialog"]').click();
+    assert.match(await at('#chosen-workspace-roles').innerText(),/阿青/);
+    const request=page.waitForResponse(r=>r.url().endsWith('/api/v1/stories')&&r.request().method()==='POST');
+    // Two quick activations while the POST is in flight must create one story.
+    await at('#create-story-button').evaluate(b=>b.addEventListener('click',()=>queueMicrotask(()=>b.click()),{once:true}));
+    const checks=width>1000?['/auto-memory-compression','/prefetch','/checkpoints'].map(path=>
+      page.waitForResponse(r=>r.url().endsWith(path)&&r.request().method()===(path==='/checkpoints'?'GET':'POST'))):[];
+    await at('#create-story-button').click();
+    const response=await request;
+    const created=await response.json();
+    assert.equal(response.status(),201,created.error?.message);
+    assert.equal(created.state.settings.advance_mode,'codepoints');
+    assert.equal(created.state.settings.model_source_window_chars,1777);
+    assert.equal(created.state.world.characters[0].fixed.name,'阿青');
+    assert.deepEqual(created.state.world.characters[0].variable.residentLocation.path,['旧城','旅店']);
+    assert.deepEqual(created.state.world.characters[0].location.path,['旧城','窗边']);
+    await at('#story-action').waitFor({state:'visible'});
+    assert.equal(await at('#story-advance-policy').inputValue(),'codepoints');
+    for(const result of await Promise.all(checks)) {
+      assert.equal(result.ok(),true);
+      assert.ok(result.url().includes('/'+created.id+'/'));
+    }
+    assert.equal(creations.length,1);
+    assert.equal(creations[0].workspace_roles.length,1);
+    const total=ctx.calls.length;
+    await page.reload();
+    await at('#story-action').waitFor({state:'visible'});
+    assert.equal(await at('#story-advance-policy').inputValue(),'codepoints');
+    assert.equal(ctx.calls.length,total);
+    assert.equal(creations.length,1);
+    assert.deepEqual(errors,[]);
+  }catch(err){
+    await shot('error');
+    console.log(width,'errors',errors,await at('#generation-status').textContent().catch(()=>''),await page.locator('dialog[open]').evaluateAll(els=>els.map(e=>[e.id,e.scrollWidth,e.clientWidth])));
+    throw err;
+  }
+}
+test('desktop chooses source and candidate, then reopens a new AI-codepoint story',t=>flow(t,1366,900));
+test('portrait phone reads every batch and selects a new story candidate',t=>flow(t,390,844,{small:true}));
+test('landscape phone retries a stopped read and never regenerates successful batches',t=>flow(t,810,390,{small:true,interrupted:true}));

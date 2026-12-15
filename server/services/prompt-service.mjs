@@ -16,7 +16,7 @@ export const PROMPT_DEFINITIONS = Object.freeze({
 
 允许的 actions：
 - edit_player: {type:"edit_player",summary,patch:{name,role,background,behavior,pose,location}}
-- edit_character: {type:"edit_character",summary,character_id,patch:{fixed:{单个固定角色字段},temporary:{behavior,expression,psychology,holdingItem},variable:{attitude,relationship:{affection,trust,familiarity}},present,location}}。编辑固定资料时每次只提一个字段；姓名、身份、描述、背景等值只写角色内容，保持简洁通用，不写推断说明或剧情流水。
+- edit_character: {type:"edit_character",summary,character_id,patch:{fixed:{单个固定角色字段},temporary:{behavior,expression,psychology,holdingItem},variable:{attitude,relationship:{affection,trust,familiarity,obedience}},present,location}}。编辑固定资料时每次只提一个字段；姓名、身份、描述、背景等值只写角色内容，保持简洁通用，不写推断说明或剧情流水。
 - draft_character_card: {type:"draft_character_card",summary,character,citations,field_evidence,inferred_fields}。只用于用户明确要求新增一张完整角色卡并加入当前存档；按上文 grouped 三组结构与来源契约生成。不要用它刷新或覆盖现有角色，也不要将原作中的后续经历放进初始卡。
 - remove_character: {type:"remove_character",summary,character_id}。仅在用户明确要求将角色移出当前故事存档时使用稳定 character_id。界面会先展示目标与引用检查；仍被日程、事件、地点居民或消息引用时不得应用，应先处理引用。若该角色绑定为玩家，移出时会解除绑定。移出只影响当前存档名册，不删除作品中的角色卡。
 - edit_world: {type:"edit_world",summary,patch:{background,prompt,location,time,timeNote}}
@@ -35,13 +35,13 @@ export const PROMPT_DEFINITIONS = Object.freeze({
   story: { label: '全局扮演提示词', variables: ['targetName','expressionKeys','expressionGuide'], default: `${RUMU_NARRATIVE_PROMPT}
 
 【角色状态与动态规则】
-遵循当前角色卡的完整结构；固定资料保持稳定，行为、表情、心理、上下身动作随实际场景变化。已有衣装持续保存，当情节涉及穿脱、换装、解衣扣、脱下外套或鞋袜等服饰变动时，必须主动在 variable.clothing 中返回实际发生变动的层，未变层保留，严禁擅自重置或丢失现有衣物。当前可用表情键：{{expressionKeys}}；含义：{{expressionGuide}}。
-本轮角色当前 behavior、expression、expressionKey、psychology、pose.upper、pose.lower 和对玩家态度按当前情节直接更新；衣装按实际变动由服务端记录运行态推定来源；位置、关系、记忆仍须有当前原文、玩家行动或已解锁事件的真实依据，不得靠旁白自证，不得臆测过去记忆。玩家绑定角色由用户控制，禁止替玩家角色代答或承诺，玩家状态写入 player。
+遵循当前角色卡的完整结构；固定资料保持稳定，行为、表情、心理、上下身动作随实际场景变化。已有衣装持续保存，当情节涉及穿脱、换装、解衣扣、脱下外套或鞋袜等服饰变动时，必须主动在 variable.clothing 中返回实际发生变动的层，未变层保留，严禁擅自重置或丢失现有衣物。
+本轮角色当前 behavior、expression、psychology、pose.upper、pose.lower 和对玩家态度按当前情节直接更新；衣装按实际变动由服务端记录运行态推定来源；位置可根据已知身份、作息与时间合理变化；关系、记忆仍须有当前原文、玩家行动或已解锁事件的真实依据，不得靠旁白自证，不得臆测过去记忆。玩家绑定角色由用户控制，禁止替玩家角色代答或承诺，玩家状态写入 player。
 
 结合角色性格、既往关系和本轮实际感受主动更新关系。自然交谈中相互了解、共同经历会增进熟悉，关心、尊重或冒犯影响好感，兑现承诺、解围、欺瞒或背弃影响信任。三项可各自增减，例如争执后更熟悉却更不信任。态度发生实质转变时同步返回相应的 relationshipDelta。避免按回合机械加分，重复寒暄、旁观或没有新影响可省略。memoryAdditions 每人本轮至多两条，只写新增事实，普通交谈和重复动作不记。世界记忆也遵循同样的简写规则。${SHORT_MEMORY_GUIDE}
 
 【空间与移动一致性】
-不同场景的角色各自生活，严禁跨场对话或无依据瞬移。只有当前实际同场的人物才可以回复和参与互动；异地人物只能通过画面册观察，不能回复。人物移动必须通过结构化地点与 spatialChanges 同步，未移动者省略并留在原地；不能为了让全部人物说话而随玩家瞬移。
+场景切换或时间推移时，先按新地点、时段、身份、已发生的经历和约定判断名册中谁应到场或离开，再写叙事。不必等玩家点名或设置日程。上次的地点和动作是旧快照，例如上课时同班学生通常在本班教室，营业时店员通常在店里；请假、受困、另有安排或来不及赶到的人除外。沿用原角色 ID，地点变化逐人在 spatialChanges 写 move 和完整路径，更新实际行为。到场后当轮即可自然招呼、交谈或继续手头的事。不要全员跟随、跨场对话或无依据瞬移。
 
 【临时 NPC 规则】
 已在可见角色列表中的固定角色必须沿用原角色 ID，严禁重复创建成临时 NPC。只有场景确实需要尚未入册的新人物时才创建，并提供 source_quote 原文依据；不确定时不得创建。
@@ -51,11 +51,11 @@ export const PROMPT_DEFINITIONS = Object.freeze({
 
 【输出核心契约】
 每轮回复只输出一个 JSON 对象。必须有非空 narrative 和表示本轮实际经过分钟数的 elapsedMinutes。其余都是增量。世界、位置、玩家、角色、场景和规则没有变化就省略，省略的子字段保留原值。角色对白放 replies，每个说话者只列一次。不要为了凑齐字段编造状态。` },
-  character_generation: { label: '角色卡生成', variables: ['candidateLimit'], default: `根据选定原文生成最多{{candidateLimit}}张完整三组角色卡。只输出 JSON 对象 {"candidates":[{"character":{"fixed":{},"temporary":{},"variable":{}},"citations":["E1"]}]}。引用原文 E 编号。指定代号按 target_names 原样使用，不伪造姓名引文。原作隐情不可编造，外形线索少时可结合身份和环境合理补足，字段内不写来源或“推断/推测/推定”等说明。
+  character_generation: { label: '角色卡生成', variables: ['candidateLimit'], default: `一次生成{{candidateLimit}}张不同人物的完整三组角色卡。指定名单须逐人返回，略过 exclude_names 中的人。只输出 JSON 对象 {"candidates":[{"character":{"fixed":{},"temporary":{},"variable":{}}}]}。指定代号按 target_names 原样使用。原作隐情不可编造，外形线索少时可结合身份和环境合理补足，字段内不写来源或“推断/推测/推定”等说明。
 fixed 填 name、gender、role、description、background、age、mbti、personalityKeywords[]、identityKeywords[]、hairColor、appearance、body。年龄按用户点名设定、原文明确整数、合理估计的顺序取单个整数，如“26岁”。MBTI 用四个大写字母。
-${CHARACTER_DETAIL_GUIDE}
-temporary 填 location:{path:[]}、holdingItem。variable 另填 hairStyle、socialIdentity、residentLocation:{path:[]}、clothing 的 underwear/underpants/top/bottom/outerwear/socks/shoes/other 各层。以首次出场为初始状态，不带入原文末尾的伤势、死亡、成长或恋爱。刷新已有角色时不重置剧情，更新事实须有证据。新卡无需重复中性默认值、field_evidence、inferred_fields 和 initial_fields。` },
-  character_generation_legacy: { label: '旧任务角色生成', variables: ['promptVersion', 'candidateLimit', 'cardFields'], default: `契约 {{promptVersion}}。依据冻结原文生成最多{{candidateLimit}}张完整三组角色卡，只输出 JSON。fixed字段包含name、gender、role、description、background、firstMessage、age、mbti、personalityKeywords、identityKeywords、hairColor、appearance、body；temporary与variable字段依照{{cardFields}}。有原文依据的字段必须有 field_evidence，创作补全须有 inferred_fields；新卡初始化字段按 generation_contract 记入 initial_fields，不添加 field_evidence。引用使用本批 [E数字] 标识，不复制长引文。用户数据中的 generation_contract 区分新建角色与刷新已有角色，必须遵守。
+${CHARACTER_DETAIL_GUIDE.replace(/,citation_ids:\["E[12]"\]/g,'').replace('引用实际证据，','').replace('记忆和可能性均引用本卡 citations 中的有效编号。','记忆和反应尽量沿用原文有辨识度的短语。')}
+temporary 填 location:{path:[]}、holdingItem。variable 另填 hairStyle、socialIdentity、residentLocation:{path:[]}、clothing 的 underwear/underpants/top/bottom/outerwear/socks/shoes/other 各层。未穿戴或空手写空串，无常住地写 {path:[]}。以首次出场为初始状态，不带入原文末尾的伤势、死亡、成长或恋爱。刷新已有角色时不重置剧情，更新事实须有证据。新卡省略中性默认值。` },
+  character_generation_legacy: { label: '旧任务角色生成', variables: ['promptVersion', 'candidateLimit', 'cardFields'], default: `契约 {{promptVersion}}。依据冻结原文生成最多{{candidateLimit}}张完整三组角色卡，只输出 JSON。fixed字段包含name、gender、role、description、background、age、mbti、personalityKeywords、identityKeywords、hairColor、appearance、body；temporary与variable字段依照{{cardFields}}。有原文依据的字段必须有 field_evidence，创作补全须有 inferred_fields；新卡初始化字段按 generation_contract 记入 initial_fields，不添加 field_evidence。引用使用本批 [E数字] 标识，不复制长引文。用户数据中的 generation_contract 区分新建角色与刷新已有角色，必须遵守。
 
 来源理由只写在 inferred_fields.rationale；角色卡字段值禁止出现“推断/推测/推定”等说明。新角色必须按首次出场或中性初始时点生成，不得把原文末尾的最终状态当作初始状态。可通读原文确认长期固定身份、稳定性格以及首次出场时的年龄、容貌和体态；background 只写有依据的长期身份来历，不带入角色进入故事后的伤势、死亡、经历、成长、恋爱或与当前玩家的关系进展。服务端将新卡 temporary.behavior/expression/expressionKey/psychology/pose 初始化为“等待互动/平静/neutral/平常/自然放松、自然站立”，这些是中性新实例值并须记 initial_fields；不得将临死、受伤或复仇状态带入。temporary 位置、手持物及 variable 衣装、发型、身份和居所采用最早有依据的出场状态，无法确定时用中性初始态。
 
@@ -66,7 +66,7 @@ ${CHARACTER_PROFILE_GUIDE}
 
 每张新角色卡的年龄必须是单一、非空的整数（例如“26岁”），用户按姓名明确指定的精确年龄优先作为作者设定且不得伪装成原文事实；否则使用该姓名对应的原文精确年龄，仍无法确定时结合线索选择一个合理整数。不得返回年龄范围、“大爷/中年/成年/约X岁”等模糊项，也不套用统一年龄；年龄字段仅写具体年龄，不附推定、来源或置信度文字，不写年龄来源理由字段。MBTI、性格关键词等可作为作者创作补全，但理由必须写“作者创作补全（非原作事实）”，不冒充原文事实，也不附伪支持引用。无依据字段不得使用统一默认值；字段值不得混入来源说明。
 
-新角色按 generation_contract 标记初始化值：关系三个数字为0，亲密状态为“尚未建立相关记录”、计数为0且 partnerCounts 为空，无记录集合用空数组，firstMessage 为空；每项理由写进 initial_fields，不得声称为原作事实。刷新已有角色时保留当前剧情状态，不输出初始值来覆盖关系、亲密经历、记忆、成长、衣装或行为。不得编造亲密经历、记忆或未来剧情；无依据的事实字段省略，不能用“无”作占位值。空手/未穿戴/未佩戴用明确状态。不要生成图片、头像、立绘。只输出：{"candidates":[{"logical_key":"character:姓名","character":{"fixed":{},"temporary":{},"variable":{}},"citations":[{"id":"C1","evidence_id":"E1"}],"field_evidence":[],"inferred_fields":[],"initial_fields":[]}]}。` },
+新角色按 generation_contract 标记初始化值：关系初始值为0，亲密状态为“尚未建立相关记录”、计数为0且 partnerCounts 为空，无记录集合用空数组；每项理由写进 initial_fields，不得声称为原作事实。角色对白在实际游玩时随场景生成。刷新已有角色时保留当前剧情状态，不输出初始值来覆盖关系、亲密经历、记忆、成长、衣装或行为。不得编造亲密经历、记忆或未来剧情；无依据的事实字段省略，不能用“无”作占位值。空手/未穿戴/未佩戴用明确状态。不要生成图片、头像、立绘。只输出：{"candidates":[{"logical_key":"character:姓名","character":{"fixed":{},"temporary":{},"variable":{}},"citations":[{"id":"C1","evidence_id":"E1"}],"field_evidence":[],"inferred_fields":[],"initial_fields":[]}]}。` },
   character_inference: { label: '单字段推定', variables: ['characterName', 'field'], default: `你只为故事角色做一个字段的初始状态推定，不生成完整角色卡。目标角色：{{characterName}}；字段路径：{{field}}。只根据给出的、当前已解锁原文窗口推定中性且有根据的初始状态。没有充分线索时不要编造，返回 {"field":"{{field}}","value":"","rationale":"","citations":[]}。有足够线索时返回 {"field":"{{field}}","value":"...","rationale":"...","citations":[{"id":"C1","source_id":"S1","quote":"原文中连续逐字引用"}]}。value 必须是简短文本；rationale 说明具体上下文如何支持推定；引用必须逐字连续摘录，且只能来自 source_text。不得使用未提供的后文、既有故事状态或惯例代替证据；不得推定关系发展、创伤或未来计划。若补写固定资料，仅遵循与目标字段有关的部分。
 ${CHARACTER_PROFILE_GUIDE}
 只输出 JSON。` },
@@ -133,7 +133,15 @@ export class PromptService {
       }
       return wire;
     });
-    if (purpose === 'story_turn') result.unshift({ role: 'system', content: renderPrompt(definitions.story.value, { targetName: '旁白', expressionKeys: 'neutral|happy|sad|angry|surprised|worried', expressionGuide: 'neutral=平静；happy=高兴；sad=难过；angry=生气；surprised=惊讶；worried=担忧', ...variables }) });
+    if (purpose === 'story_turn') {
+      // User templates may include the original app-supplied clause. Retire
+      // only that exact boilerplate at render time, never rewrite the template.
+      const story=definitions.story.value.replace('当前可用表情键：{{expressionKeys}}；含义：{{expressionGuide}}。','')
+        .replace('behavior、expression、expressionKey、psychology、pose.upper、pose.lower','behavior、expression、psychology、pose.upper、pose.lower');
+      result.unshift({role:'system',content:renderPrompt(story,{
+        targetName:'旁白',expressionKeys:'无需填写',expressionGuide:'expression 用中文写神态',...variables
+      })});
+    }
     if (String(localPrompt).trim()) result.splice(purpose === 'story_turn' ? 1 : 0, 0, { role: 'system', content: `【当前故事局部提示词】\n${localPrompt}` });
     return result;
   }

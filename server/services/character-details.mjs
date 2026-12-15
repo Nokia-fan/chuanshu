@@ -8,9 +8,12 @@ body 只写身材：用身高、骨架、肩腰比例、体型等勾勒轮廓，
 
 export const SHORT_MEMORY_GUIDE = '记忆一事一条，尽量用8至20字，只留动作、对象和关键结果，主语明确可省。保留关键因果、否定、承诺与不确定性。省去对白、神态、评论和重复资料。';
 
+export const CONSEQUENCE_GUIDE = '原文明写的不可逆转折优先独立一条。condition 取能提前开启的场景或话题。若说话时被灭口或意外中断，用“被问及…”作条件。prompt 按“先透露什么，接着说『最后一句原话』，刚要继续就发生什么”写清。点明当事人的最终状态，如身亡，别只写异象。未出口的内容留白。';
+
 export const CHARACTER_DETAIL_GUIDE = `${CHARACTER_PROFILE_GUIDE}
-variable.memories=[{text,citation_ids:["E1"]}]。只记开局前本人已知或亲历的要事，包括后文才证实的旧事。引用实际证据，不把后来的调查或揭露过程写进开局，不把传闻当事实。秘密不写入简介、背景、关键词或条件。时间有冲突就省略时间。保留本人做过的关键行为，不要只写事后处置。身份、日常和群体常识不凑成记忆，没有依据就留空。${SHORT_MEMORY_GUIDE}
-variable.possibilities=[{condition,prompt,citation_ids:["E2"]}]，可多条，初始关闭。condition 每轮都发送，只写当前可判断的触发情境，尽量4至12字，如“被追问来访者身份”。不写开关词、解除条件、原因或反应。相近情境合并，按人物特征选取，不凑数。prompt 仅开启时发送，简述该情境下的行为和语气，不重复条件或规定退出步骤。记忆和可能性均引用本卡 citations 中的有效编号。`;
+variable.memories=[{text,citation_ids:["E1"]}]。只记开局前本人已知或亲历的要事，包括后文才证实的旧事。引用实际证据，不把后来的调查或揭露过程写进开局，不把传闻当事实。秘密不写入简介、背景、关键词或条件。时间有冲突就省略时间。保留本人做过的关键行为及隐瞒的往事，别只写事后处置。记清亲眼所见、转述及明确不知的部分。身份、日常和群体常识不凑成记忆，没有依据就留空。${SHORT_MEMORY_GUIDE}
+variable.intimacy={totalCount,partnerCounts:[{name,count}]} 只计开局前实际性交，接吻、抚摸、口交不计次数或对象。0即未有性交。原文优先，已有性交经历但次数不详时结合关系长短和实际相处情况估计。区分亲生与继养。非零须分对象列足次数，优先姓名，无名按原文称呼（丈夫、朋友甲、陌生人等），不明部分写“对象不详”，不臆造姓名。
+variable.possibilities=[{condition,prompt,citation_ids:["E2"]}]，可多条，初始关闭。condition 每轮都发送，只写当前可判断的触发情境，尽量4至12字。不写开关词、解除条件、原因或反应。相近情境合并，按人物特征选取，不凑数。prompt 仅开启时发送，写人物反应或外部后果，不重复条件或规定退出步骤。${CONSEQUENCE_GUIDE}记忆和可能性均引用本卡 citations 中的有效编号。`;
 
 function invalid(message) { throw new HttpError(422,'character_details_invalid',message); }
 function text(value, label, max) {
@@ -80,6 +83,28 @@ export function possibilityContext(characters, visibleIds) {
     character_id:!visibleIds || visibleIds.has(String(c.id)) ? String(c.id) : 'unseen_'+key(String(c.id)),
     id,condition,enabled:enabled===true,...(enabled===true?{prompt}:{})
   })));
+}
+
+// A turn uses short 1-based numbers so the model need not transcribe UUIDs.
+// Resolve against this request's immutable list, never the post-turn roster.
+// Older clients may still send full {character_id,id} pairs.
+export function resolvePossibilityToggles(toggles, references = []) {
+  if (!Array.isArray(toggles)) return [];
+  const result = [];
+  for (const row of toggles) {
+    if (typeof row?.character_id === 'string' && typeof row.id === 'string' && row.n === undefined) {
+      result.push({character_id:row.character_id,id:row.id});
+      continue;
+    }
+    let n = row?.n ?? row;
+    if (typeof n === 'string' && /^[1-9]\d*$/u.test(n)) n = Number(n);
+    if (!Number.isSafeInteger(n) || n < 1 || n > references.length) continue;
+    const target = references[n-1];
+    if (row?.character_id !== undefined && row.character_id !== target.character_id) continue;
+    if (row?.id !== undefined && row.id !== target.id) continue;
+    result.push({character_id:target.character_id,id:target.id});
+  }
+  return result;
 }
 
 export function applyPossibilityToggles(world, toggles, allowed, turnId) {

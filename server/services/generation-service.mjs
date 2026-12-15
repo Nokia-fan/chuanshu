@@ -1,6 +1,8 @@
+import { prepareCharacterSource, sourceContext } from './generation-source-plan.mjs';
+import { generationLocations, locationFields } from './generation-locations.mjs';
 import { generatedDetails, normalizePossibilities } from './character-details.mjs';
 import { promptMessage, renderPrompt } from './prompt-service.mjs';
-import { inspectCharacterCardMetaLanguage, inspectProfileCompleteness, isCreativeInferencePath, normalizeCharacterItemAbsence, normalizeExactNumericAge, REQUIRED_PROFILE_PATHS } from '../../shared/domain/character-profile-contract.mjs';
+import { describeIntimacyPartners, partnerDescription, inspectCharacterCardMetaLanguage, inspectProfileCompleteness, isCreativeInferencePath, normalizeCharacterItemAbsence, normalizeExactNumericAge, REQUIRED_PROFILE_PATHS } from '../../shared/domain/character-profile-contract.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalJson } from '../../shared/schema/canonical.mjs';
 import { CHARACTER_GENERATION_PROMPT_VERSION, CHARACTER_INFERENCE_PROMPT_VERSION, CHARACTER_TEXT_STATE_VERSION } from '../../shared/schema/versions.mjs';
@@ -17,7 +19,7 @@ import {
 import { HttpError } from '../http/errors.mjs';
 import { buildGenerationEvidence, parseGenerationOutput, resolveGenerationEvidence } from './generation-output.mjs';
 import { effectiveCharacterFieldLocks, refreshStoryCharacter } from '../../shared/domain/character-card-refresh.mjs';
-import { synchronizeStoryLocations } from '../../shared/domain/story-location-state.mjs';
+import { placeNewRosterCharacter, synchronizeStoryLocations } from '../../shared/domain/story-location-state.mjs';
 import { sanitizeAndParseJson } from '../http/json-repair.mjs';
 import { mergeProviderUsage } from './token-usage.mjs';
 import { adaptCandidateToStandardShape } from './character-candidate-adapter.mjs';
@@ -28,7 +30,7 @@ const digest = (value) => createHash('sha256').update(value).digest('hex');
 const MAX_CANDIDATES = 40;
 const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const definedObject = (value) => Object.fromEntries(Object.entries(value).filter(([, item]) => item !== undefined));
-const REQUIRED_CARD_FIELDS = CHARACTER_STATE_FIELDS;
+const REQUIRED_CARD_FIELDS = {...CHARACTER_STATE_FIELDS,fixed:CHARACTER_STATE_FIELDS.fixed.filter(field=>field!=='firstMessage')};
 const NEW_CHARACTER_INITIAL_VALUES = Object.freeze([
   ['fixed.firstMessage', '', '新角色初始卡不预填剧情中的后续对白。'],
   ['temporary.present', true, '新角色卡按首次出场的初始实例处理；此值不是后文生死结局。'],
@@ -218,6 +220,7 @@ function cleanScope(payload, document) {
     document_id: document.id,
     document_revision: document.source_revision,
     mode: payload.mode === 'keyword' ? 'keyword' : payload.mode === 'combined' ? 'combined' : 'chapter',
+    ...(payload.source_books!==undefined ? {source_books:payload.source_books,workspace_id:payload.workspace_id} : {}),
     selected_chapter_indices: Array.isArray(payload.selected_chapter_indices)
       ? [...new Set(payload.selected_chapter_indices.map(Number).filter(Number.isSafeInteger))]
       : [],
@@ -231,6 +234,14 @@ function cleanScope(payload, document) {
     },
     input_budget: Math.max(1, Math.min(1000000, Number(payload.input_budget) || 12000))
   };
+}
+
+function specifiedNames(request) {
+  const params = request.parameters;
+  if (params.assistant_application_intent) return [];
+  // A refresh may only reuse the player's verified name on the original card.
+  if (params.profile_policy === 'refresh_existing') return params.regeneration?.specified_name ? [params.regeneration.specified_name] : [];
+  return request.scope.target_names || [];
 }
 
 function safeConnection(snapshot) {
@@ -513,7 +524,7 @@ function candidateClaims(data) {
 function sourceCoordinate(citations = []) {
   const valid = citations.filter((item) => Number.isSafeInteger(Number(item.chapter_index)) && Number.isSafeInteger(Number(item.end)) && item.document_revision);
   const revisions = new Set(valid.map((item) => String(item.document_revision)));
-  if (revisions.size !== 1) return null;
+  if (revisions.size !== 1 || new Set(valid.map(item=>item.document_id).filter(Boolean)).size>1) return null;
   const latest = valid.reduce((best, item) => !best || Number(item.chapter_index) > best.chapter_index
     || (Number(item.chapter_index) === best.chapter_index && Number(item.end) > best.end)
     ? { chapter_index: Number(item.chapter_index), end: Number(item.end), chapter_id: item.chapter_id || null }
@@ -524,7 +535,7 @@ function sourceCoordinate(citations = []) {
 function firstSourceCoordinate(citations = []) {
   const valid = citations.filter((item) => Number.isSafeInteger(Number(item.chapter_index)) && Number.isSafeInteger(Number(item.end)) && item.document_revision);
   const revisions = new Set(valid.map((item) => String(item.document_revision)));
-  if (revisions.size !== 1) return null;
+  if (revisions.size !== 1 || new Set(valid.map(item=>item.document_id).filter(Boolean)).size>1) return null;
   const first = valid.reduce((best, item) => !best || Number(item.chapter_index) < best.chapter_index
     || (Number(item.chapter_index) === best.chapter_index && Number(item.start ?? item.end) < best.start)
     ? { chapter_index: Number(item.chapter_index), start: Number(item.start ?? item.end), end: Number(item.end), chapter_id: item.chapter_id || null }
@@ -949,7 +960,7 @@ function normalizeCandidate(rawInput, ranges, batchIndex, { sparse = false, comp
 
   // Only an exact target from the frozen player request can supply a name.
   // A group reference provides context, never evidence for a made-up label.
-  const playerNamed = completeness_mode === 'new_complete' && specified_names.includes(name)
+  const playerNamed = complete && specified_names.includes(name)
     && !citations.some(citation => citation.quote.includes(name));
   if (playerNamed) {
     raw.field_evidence = (raw.field_evidence || []).filter(item => item?.field !== 'fixed.name');
@@ -1184,14 +1195,14 @@ function normalizeCandidate(rawInput, ranges, batchIndex, { sparse = false, comp
 function completeCreativeProvenance(candidate, completenessMode = 'new_complete') {
   const card = candidate.character ?? candidate.card;
   if (!card || !Array.isArray(candidate.citations) || !Array.isArray(candidate.field_evidence) || (candidate.inferred_fields !== undefined && !Array.isArray(candidate.inferred_fields))) return;
-  if (completenessMode !== 'new_complete') return;
+  if (!['new_complete','refresh_existing'].includes(completenessMode)) return;
 
   const initialPaths = new Set((Array.isArray(candidate.initial_fields) ? candidate.initial_fields : [])
     .map((item) => typeof item === 'string' ? item : item?.field).filter(Boolean));
   const claims = [...candidate.field_evidence, ...(candidate.inferred_fields || [])];
   const fields = [...REQUIRED_PROFILE_PATHS.filter((field) => field !== 'location.path'), 'temporary.location.path', 'variable.socialIdentity', 'variable.residentLocation.path', 'variable.residentLocation'];
   for (const field of fields) {
-    if (field === 'fixed.age' || initialPaths.has(field) || !isCreativeInferencePath(field) || !hasInformativeCardValue(valueAt(card, field)) || claims.some((item) => field === item.field || field.startsWith(`${item.field}.`))) continue;
+    if (field === 'fixed.age' || (completenessMode==='refresh_existing' && field.startsWith('variable.intimacy.')) || initialPaths.has(field) || !isCreativeInferencePath(field) || !hasInformativeCardValue(valueAt(card, field)) || claims.some((item) => field === item.field || field.startsWith(`${item.field}.`))) continue;
     const claim = { field, rationale: '作者创作补全（非原作事实）；本字段不由原文引用支持。', citation_ids: [] };
     candidate.inferred_fields ||= [];
     candidate.inferred_fields.push(claim);
@@ -1216,11 +1227,11 @@ function normalizeBackedCandidate(raw, ranges, batchIndex, options = {}) {
   const completenessMode = options.completeness_mode || (options.complete ? 'new_complete' : 'legacy_read');
   if (completenessMode !== 'refresh_existing') applyNewCharacterInitialState(candidate);
   if (options.complete) completeCreativeProvenance(candidate, completenessMode);
-  const omittedFields = [];
+  const omittedFields = Array.isArray(raw.unmatched_details) ? raw.unmatched_details.filter(f=>['variable.memories','variable.possibilities'].includes(f)) : [];
   const root = candidate.character ?? candidate.card;
   if (isRecord(root?.variable?.relationship)) {
     const relationship = root.variable.relationship;
-    const unknownKeys = Object.keys(relationship).filter((key) => !['affection', 'trust', 'familiarity'].includes(key));
+    const unknownKeys = Object.keys(relationship).filter((key) => !['affection', 'trust', 'familiarity','obedience'].includes(key));
     if (unknownKeys.length && options.sparse) {
       for (const key of unknownKeys) delete relationship[key];
       candidate.field_evidence = (candidate.field_evidence || []).filter((item) => item.field !== 'variable.relationship' && !unknownKeys.some((key) => item.field === `variable.relationship.${key}`));
@@ -1238,6 +1249,7 @@ function normalizeBackedCandidate(raw, ranges, batchIndex, options = {}) {
 
     if (relationship.familiarity !== undefined) relationship.familiarity = clampRel(relationship.familiarity, 0, 100, 0);
     else if (completenessMode === 'new_complete') relationship.familiarity = 0;
+    if (relationship.obedience !== undefined) relationship.obedience = clampRel(relationship.obedience,-100,100,0);
   } else if (completenessMode === 'new_complete' && isRecord(root?.variable)) {
     root.variable.relationship = { affection: 0, trust: 0, familiarity: 0 };
   }
@@ -1268,6 +1280,11 @@ function normalizeBackedCandidate(raw, ranges, batchIndex, options = {}) {
       normalized.character.variable.possibilities ??= [];
       normalized.initial_fields = normalized.initial_fields.filter(item=>!claims.some(c=>c.field===item.field));
       normalized.field_evidence.push(...claims);
+      if(completenessMode==='new_complete'){
+        delete normalized.character.fixed.firstMessage;
+        for(const key of ['initial_fields','inferred_fields','field_evidence'])
+          normalized[key]=normalized[key].filter(item=>item.field!=='fixed.firstMessage');
+      }
       return { ...normalized, omitted_fields: omittedFields };
     } catch (error) {
       const rawPath = error.details?.field_path;
@@ -1299,8 +1316,159 @@ function normalizeBackedCandidate(raw, ranges, batchIndex, options = {}) {
   throw new HttpError(422, 'generation_field_evidence_missing', '角色资料缺少足够的原文依据。');
 }
 
+// Upgrade just the built-in protocol phrases in old saved templates when
+// composing a request. Do not modify the user's persisted template or draft.
+function compactCardTemplate(value) {
+  return value.replace(',"citations":["E1"]','').replace('引用原文 E 编号。','')
+    .replace('，不伪造姓名引文','')
+    .replace(/,citation_ids:\["E[12]"\]/g,'')
+    .replace('引用实际证据，','')
+    .replace('记忆和可能性均引用本卡 citations 中的有效编号。','记忆和反应尽量沿用原文有辨识度的短语。')
+    .replace('新卡无需重复中性默认值、field_evidence、inferred_fields 和 initial_fields。','新卡省略中性默认值。')
+    .replace('根据选定原文生成最多{{candidateLimit}}张完整三组角色卡。','一次生成{{candidateLimit}}张不同人物的完整三组角色卡。指定名单须逐人返回，略过 exclude_names 中的人。');
+}
+
+// Reconnect compact detail rows to real local text. A character's name
+// alone is not sufficient support for a memory or a conditional reaction.
+function localDetailId(item,name,catalog) {
+  const value=[item?.text,item?.condition,item?.prompt].filter(Boolean).join(' ');
+  if(value.length>1200) return null;
+  const words=(name?value.replaceAll(name,' '):value).match(/[\p{L}\p{N}]{2,}/gu)||[];
+  const keys=new Set();
+  for(const word of words) {
+    for(let n=Math.min(word.length,6);n>=2;n--) {
+      for(let i=0;i<=word.length-n;i++) keys.add(word.slice(i,i+n));
+    }
+  }
+  if(!keys.size) return null;
+  const phrases=[...keys].sort((a,b)=>b.length-a.length);
+  let best=null,score=0;
+  for(const [id,{quote}] of catalog) {
+    const named=name && quote.includes(name);
+    let strongest='',second='';
+    for(const key of phrases) {
+      if(!quote.includes(key)) continue;
+      if(!strongest) strongest=key;
+      else if(!strongest.includes(key)) {second=key;break;}
+    }
+    if(!strongest || strongest.length<4 && !named || strongest.length<3 && !second) continue;
+    const points=strongest.length*2+second.length+(named?5:0);
+    if(points>score) {best=id;score=points;}
+  }
+  return best;
+}
+
+// Compact generation deliberately omits the citation envelope. Preserve the
+// proposed pre-story record as an editable inference, never as an original
+// quote. Explicit evidence and older initial_fields use their normal path.
+function compactInitialIntimacy(candidate) {
+  const value = candidate.character?.variable?.intimacy;
+  if (!isRecord(value)) return;
+  const hasClaim = list => Array.isArray(list) && list.some(item =>
+    /^variable\.intimacy(?:\.|$)/u.test(String(item?.field ?? item)));
+  if (hasClaim(candidate.initial_fields) || hasClaim(candidate.field_evidence) ||
+      hasClaim(candidate.inferred_fields)) return;
+  const countOf = input => {
+    if (typeof input === 'string' && /^\d+$/u.test(input.trim())) input = Number(input);
+    return Number.isSafeInteger(input) && input >= 0 ? input : null;
+  };
+  const total = countOf(value.totalCount);
+  const byPartner = new Map();
+  const withoutCount = new Set();
+  let anonymous = 0;
+  for (const row of Array.isArray(value.partnerCounts) ? value.partnerCounts : []) {
+    const name = partnerDescription(typeof row === 'string' ? {name:row} : row).normalize('NFC');
+    const count = countOf(row?.count);
+    if (name === '对象不详') { anonymous = Math.max(anonymous, count || 0); continue; }
+    if (count === null) { withoutCount.add(name); continue; }
+    if (!count) continue;
+    // Repeated rows are cumulative snapshots of the same partner.
+    byPartner.set(name, Math.max(count, byPartner.get(name) || 0));
+  }
+  const partnerCounts = Array.from(byPartner, ([name, count]) => ({ name, count }));
+  const sum = partnerCounts.reduce((n, partner) => n + partner.count, 0);
+  if ((total === null && !sum && !anonymous) || !Number.isSafeInteger(sum)) return;
+  const totalCount = Math.max(total ?? sum + anonymous, sum);
+  if (!Number.isSafeInteger(totalCount)) return;
+  const missing = [...withoutCount].filter(name => !byPartner.has(name));
+  if (totalCount > sum && missing.length === 1 && !anonymous) {
+    partnerCounts.push({name:missing[0], count:totalCount - sum});
+  }
+  const record = describeIntimacyPartners({ totalCount, partnerCounts, sexualStatus:totalCount > 0 ? '有过经历' : '未经历' });
+  candidate.character.variable.intimacy = record;
+  if (!Array.isArray(candidate.inferred_fields)) candidate.inferred_fields = [];
+  for (const key of Object.keys(record)) {
+    if (!hasInformativeCardValue(record[key])) continue;
+    candidate.inferred_fields.push({field:'variable.intimacy.'+key,
+      rationale:'作者创作补全（非原作事实）。按出场前资料设定的初始经历，未核实为原文精确统计。',citation_ids:[]});
+  }
+}
+
+function resolveCard(raw,evidence,complete) {
+  const card=complete?adaptCandidateToStandardShape(raw):raw;
+  if(!complete || !evidence.plain) return resolveGenerationEvidence(card,evidence.catalog,{complete});
+  const name=rawCandidateName(card);
+  const catalog=evidence.originalCatalog||evidence.catalog;
+  const variables=card.character?.variable;
+  const omitted=[];
+  for(const field of ['memories','possibilities']) {
+    if(!Array.isArray(variables?.[field])) continue;
+    variables[field]=variables[field].flatMap(row=>{
+      if(row?.citation_ids || card.citations?.length) return [row];
+      // A legacy entry with runtime identity may describe a later interaction.
+      // Only infer anchors for the plain initial-detail format.
+      if(!isRecord(row) || row.id || row.known_from || row.source) return [];
+      const item=row;
+      const id=localDetailId(item,name,catalog);
+      if(!id) {omitted.push('variable.'+field);return [];}
+      return [{...item,citation_ids:[id]}];
+    });
+  }
+  const resolved=resolveGenerationEvidence(card,catalog,{complete});
+  if (!card.citations?.length) {
+    compactInitialIntimacy(resolved);
+    // The compact model may omit the scene when it is not in the source.
+    // Use the roster's private fallback, never the player's current scene.
+    const role = resolved.character;
+    if (name && isRecord(role?.temporary) && !role.location?.path?.length &&
+        !role.temporary.location?.path?.length && !role.temporary.location?.locationId &&
+        !role.temporary.location?.sceneId) {
+      const home = role.variable?.residentLocation?.path;
+      role.temporary.location = {path:Array.isArray(home) && home.length ? [...home] : [name.slice(0,80)+'所在处']};
+    }
+  }
+  if(omitted.length) resolved.unmatched_details=[...new Set(omitted)].filter(path=>!valueAt(card.character,path)?.length);
+  return resolved;
+}
+
+function compactCardMessages(batch,options) {
+  const template=options.custom_system_prompt ?? options.frozen_template;
+  const fallback=promptMessage('character_generation',{candidateLimit:options.candidate_limit}).content;
+  const system=template==null?compactCardTemplate(fallback):renderPrompt(compactCardTemplate(template),{candidateLimit:options.candidate_limit});
+  const refresh=options.profile_policy==='refresh_existing';
+  const {prompt,initialization_mode,...scene}=options.instance_context||{};
+  const payload={
+    task:refresh?'refresh_existing_character':'complete_character_instances',
+    ...locationFields(options.location_reference,refresh ? scene.location : null),
+    ...(refresh?{generation_contract:{id:'existing_character_refresh_v1'},instance_context:scene}:{}),
+    target_names:options.target_names||[],candidate_limit:options.candidate_limit,
+    ...(options.exclude_names?.length?{exclude_names:options.exclude_names}:{}),
+    source_ranges:batch.evidence.promptRanges,
+    ...(batch.evidence.notes?{character_notes:batch.evidence.notes}:{})
+  };
+  return [
+    ...(prompt?.trim()?[{role:'system',content:'【当前故事局部提示词】\n'+prompt}]:[]),
+    ...(system.trim()?[{role:'system',content:system + (refresh
+      ? '\n重生成同名角色的完整候选。补全临时状态 behavior、expression、expressionKey、psychology、pose.upper、pose.lower 和态度 variable.attitude。空手或未穿戴的层填空字符串，不虚构物品或经历。'
+      : '')}]:[]),
+    ...(options.local_prompt?[{role:'system',content:'用户补充要求：'+options.local_prompt}]:[]),
+    {role:'user',content:canonicalJson(payload)}
+  ];
+}
+
 function promptFor(batch, batchIndex, batchCount, options) {
-  const { promptRanges } = buildGenerationEvidence(batch.ranges);
+  if(batch.evidence?.plain && isCompleteProfilePolicy(options.profile_policy)) return compactCardMessages(batch,options);
+  const { promptRanges } = batch.evidence || buildGenerationEvidence(batch.ranges);
   const generationContract = generationContractFor(options.profile_policy);
   if(isCompleteProfilePolicy(options.profile_policy)) {
     // Keep search hits, checksums and offsets in the frozen local evidence catalog.
@@ -1312,7 +1480,7 @@ function promptFor(batch, batchIndex, batchCount, options) {
     const messages = [
       sysMsg,
       ...(options.local_prompt ? [{ role: 'system', content: `用户补充要求：${options.local_prompt}` }] : []),
-      { role:'user', content:canonicalJson({ task:'complete_character_instances', generation_contract:generationContract, instance_context:options.instance_context||{}, target_names:options.target_names||[], candidate_limit:options.candidate_limit, source_ranges:sourceRanges }) }
+      { role:'user', content:canonicalJson({ task:'complete_character_instances', generation_contract:generationContract, instance_context:options.instance_context||{}, ...locationFields(options.location_reference,options.instance_context?.location), target_names:options.target_names||[], candidate_limit:options.candidate_limit, source_ranges:sourceRanges }) }
     ];
     return messages.filter((m) => Boolean(m.content && m.content.trim()));
   }
@@ -1330,8 +1498,8 @@ function repairableProfilePaths(error) {
     .map((issue) => issue.path === 'location.path' ? 'temporary.location' : issue.path))];
 }
 
-function generationRepairMessages(batch, entries, profilePolicy, localPrompt = '') {
-  const { catalog } = buildGenerationEvidence(batch.ranges);
+function generationRepairMessages(batch, entries, profilePolicy, localPrompt = '', locations = null) {
+  const { catalog } = batch.evidence || buildGenerationEvidence(batch.ranges);
   const candidates = entries.map(({ candidateIndex, raw, paths }) => {
     const root = raw.character ?? raw.card ?? {};
     const fixed = isRecord(root.fixed) ? root.fixed : root;
@@ -1354,13 +1522,14 @@ function generationRepairMessages(batch, entries, profilePolicy, localPrompt = '
     const name=names.find(n=>entry.quote.includes(n) && (counts.get(n)||0)<3);
     if (!name) continue;
     counts.set(name,(counts.get(name)||0)+1);
-    source_ranges.push(profilePolicy === 'complete' ? {text:entry.quote} : {source_id:entry.source_id,evidence_id:id,text:entry.quote});
+    source_ranges.push(batch.evidence?.plain || profilePolicy === 'complete' ? {text:entry.quote} : {source_id:entry.source_id,evidence_id:id,text:entry.quote});
   }
   return [
     { ...promptMessage('generation_repair') },
     ...(localPrompt ? [{ role: 'system', content: `用户本次补充要求：${localPrompt}` }] : []),
     { role: 'user', content: canonicalJson({
       task: 'repair_missing_profile_fields',
+      ...(entries.some(e=>e.paths.some(p=>/^(?:temporary\.location|variable\.residentLocation)(?:\.|$)/u.test(p))) ? locationFields(locations) : {}),
       generation_contract: {id:generationContractFor(profilePolicy).id},
       candidates,
       source_ranges
@@ -1384,8 +1553,10 @@ function validateGenerationRepair(response, entries, profilePolicy) {
     const row = matches[0];
     const fields = new Map();
     if (isRecord(row) && isRecord(row.fields)) {
-      for (const [path, supplied] of Object.entries(row.fields)) {
-        if (!expected.paths.includes(path)) continue;
+      // Read from the frozen list, never let extra model keys overwrite good fields.
+      for (const path of expected.paths) {
+        const supplied = Object.hasOwn(row.fields,path) ? row.fields[path] : valueAt(row.fields,path);
+        if (supplied === undefined) continue;
         const simple = !isRecord(supplied) || (!Object.hasOwn(supplied,'value') && Array.isArray(supplied.path));
         const item = simple ? {value:supplied} : supplied;
         if ((!isCreativeInferencePath(path) && path !== 'fixed.age') || !isRecord(item)) continue;
@@ -1395,7 +1566,11 @@ function validateGenerationRepair(response, entries, profilePolicy) {
           if (exactAge) fields.set(path, { value: exactAge, rationale: '', source_id: '', quote: '', author_completion: true });
           continue;
         }
-        if (profilePolicy==='complete' && !item.rationale && !item.reason && !item.source_id && !item.quote && hasInformativeCardValue(value)) {
+        const creative = isCompleteProfilePolicy(profilePolicy) && !path.startsWith('variable.intimacy.');
+        const explicitAbsence = (value === '' && (path === 'temporary.holdingItem' || path.startsWith('variable.clothing.')))
+          || (path === 'variable.residentLocation' && Array.isArray(value?.path) && value.path.length === 0);
+        if (creative && !item.rationale && !item.reason && !item.source_id && !item.quote &&
+            (hasInformativeCardValue(value) || explicitAbsence)) {
           fields.set(path,{value,rationale:'作者创作补全（非原作事实）；仅补全候选缺失项。',author_completion:true});
           continue;
         }
@@ -1403,12 +1578,9 @@ function validateGenerationRepair(response, entries, profilePolicy) {
         const sourceId = typeof item.source_id === 'string' && item.source_id.trim() ? item.source_id.trim() : '';
         const quote = typeof item.quote === 'string' && item.quote.trim() ? item.quote.trim() : '';
         const authorCompletion = rationale.startsWith('作者创作补全（非原作事实）');
-        const ageInference = /(?:年龄.{0,16}(?:推定|推断|推测)|(?:推定|推断|推测).{0,16}年龄)/u.test(rationale);
-        const noCitationAuthorCompletion = profilePolicy === 'complete' && path !== 'fixed.age' && authorCompletion && !sourceId && !quote;
-        if (!hasInformativeCardValue(value) || !rationale || (noCitationAuthorCompletion
-          ? false
-          : !sourceId || !quote || (authorCompletion && (profilePolicy !== 'complete' || path === 'fixed.age' || sourceId || quote)))
-          || (path === 'fixed.age' && !ageInference)) continue;
+        const noCitationAuthorCompletion = creative && authorCompletion && !sourceId && !quote;
+        if (!hasInformativeCardValue(value) || !rationale ||
+            (!noCitationAuthorCompletion && (!sourceId || !quote || authorCompletion))) continue;
         fields.set(path, { value, rationale, source_id: sourceId, quote, author_completion: noCitationAuthorCompletion });
       }
     }
@@ -1417,7 +1589,7 @@ function validateGenerationRepair(response, entries, profilePolicy) {
   return result;
 }
 
-function applyGenerationRepair(raw, repairs, ranges, candidateIndex, profilePolicy) {
+function applyGenerationRepair(raw, repairs, ranges, candidateIndex) {
   const candidate = adaptCandidateToStandardShape(structuredClone(raw));
   const card = candidate.character ?? candidate.card;
   if (!isRecord(card)) throw new HttpError(422, 'generation_repair_invalid', '角色缺字段修复目标候选无效。');
@@ -1431,7 +1603,7 @@ function applyGenerationRepair(raw, repairs, ranges, candidateIndex, profilePoli
     }
     if (repair.author_completion) {
       assignAt(card, path, repair.value);
-      if (path !== 'fixed.age') candidate.inferred_fields.push({ field: path, rationale: repair.rationale, citation_ids: [] });
+      if (path !== 'fixed.age' && hasInformativeCardValue(repair.value)) candidate.inferred_fields.push({ field: path, rationale: repair.rationale, citation_ids: [] });
       continue;
     }
     const baseCitationId = `R${candidateIndex + 1}_${citationIndex + 1}`;
@@ -1447,6 +1619,64 @@ function applyGenerationRepair(raw, repairs, ranges, candidateIndex, profilePoli
     if (!normalizedCitation?.quote) throw new HttpError(422, 'generation_repair_invalid', '角色缺字段修复引用无效。');
   }
   return candidate;
+}
+
+function parseProfileRepairs({response,entries,batch,batchIndex,request,promptVersion,originalResponse}) {
+  const repairs=validateGenerationRepair(response,entries,request.parameters.profile_policy);
+  const repaired = [];
+  const failures = [];
+  for (const entry of entries) {
+    try {
+      const raw = applyGenerationRepair(entry.raw, repairs.get(entry.candidateIndex), batch.ranges, entry.candidateIndex);
+      const candidate = normalizeBackedCandidate(raw, batch.ranges, batchIndex, {
+        sparse: [CHARACTER_GENERATION_PROMPT_VERSION,'character_generation_v10','character_generation_v9', 'character_generation_v8', 'character_generation_v7', 'character_generation_v6'].includes(promptVersion),
+        complete: true,
+        completeness_mode: completenessModeForProfilePolicy(request.parameters.profile_policy),
+        candidate_names: request.scope.target_names || [],
+        specified_names: specifiedNames(request),
+        local_prompt: request.parameters.local_prompt || '',
+        is_repair: true
+      });
+      const allowed = request.scope.target_names?.length ? new Set(request.scope.target_names) : null;
+      if (allowed && !allowed.has(candidate.character.fixed.name)) throw new HttpError(422, 'generation_target_mismatch', '该人物不是指定生成目标。');
+      repaired.push({ candidate, candidateIndex: entry.candidateIndex });
+    } catch (error) {
+      failures.push({ candidateIndex: entry.candidateIndex, error });
+    }
+  }
+  return {
+    repaired: repaired.map(({ candidate, candidateIndex }) => ({
+      candidate,
+      candidateIndex,
+      response: {
+        model: originalResponse.model,
+        finish_reason: originalResponse.finish_reason,
+        usage: originalResponse.usage,
+        attempt_id: originalResponse.attempt_id,
+        repair_attempt_id: response.attempt_id || null,
+        repair_usage: response.usage || null
+      }
+    })),
+    failures
+  };
+}
+
+// Older refresh jobs rejected direct values even after both calls succeeded.
+// Revalidate the stored pair without another provider call, only on an
+// explicit retry and only under the identical frozen batch.
+function recoverRejectedRepair(prior, batchKey, args) {
+  if (!prior?.repair_result_json || prior.repair_status!=='failed' ||
+      args.request.parameters.profile_policy!=='refresh_existing') return null;
+  try {
+    const saved=JSON.parse(prior.repair_request_json);
+    if (saved.batch_key!==batchKey) return null;
+    const response=JSON.parse(prior.repair_result_json);
+    const outcome=parseProfileRepairs({...args,response});
+    if (!outcome.failures.length && outcome.repaired.length===args.entries.length) {
+      return {outcome,saved,response};
+    }
+  } catch { /* A malformed prior response cannot satisfy this explicit retry. */ }
+  return null;
 }
 
 async function saveBatchRequest(db, jobId, batchIndex, batchKey, promptVersion) {
@@ -1637,10 +1867,17 @@ export class GenerationService {
     return { ...result, preview: { document_revision: preview.document_revision, range_count: preview.ranges.length, total_chars: preview.total_chars } };
   }
 
-  async #repairBatchCandidates({ job, request, ownerId, connection, batch, batchIndex, batchKey, promptVersion, entries, savedBatch, originalResponse }) {
+  async #repairBatchCandidates({ job, request, ownerId, connection, batch, batchIndex, batchKey, promptVersion, entries, savedBatch, priorRejectedRepair, originalResponse }) {
     let response = savedBatch?.repair_result_json ? JSON.parse(savedBatch.repair_result_json) : null;
     let savedRequest = savedBatch?.repair_request_json ? JSON.parse(savedBatch.repair_request_json) : null;
     if (!response) {
+      if (!savedBatch?.repair_status && !savedRequest && priorRejectedRepair) {
+        const recovered=recoverRejectedRepair(priorRejectedRepair,batchKey,{entries,batch,batchIndex,request,promptVersion,originalResponse});
+        if (recovered) {
+          await saveBatchRepair(this.db,job.id,batchIndex,{status:'result_saved',request:recovered.saved,response:recovered.response,error:null});
+          return recovered.outcome;
+        }
+      }
       if (savedBatch?.repair_status === 'requesting' || savedBatch?.repair_status === 'unknown'
         || savedBatch?.repair_request_json || savedBatch?.repair_status === 'failed') {
         if (savedBatch?.repair_status === 'requesting' || savedBatch?.repair_status === 'unknown' || savedBatch?.repair_request_json && !savedBatch?.repair_error_json) {
@@ -1651,7 +1888,14 @@ export class GenerationService {
         return { failures: entries.map((entry) => ({ candidateIndex: entry.candidateIndex, error })) };
       }
 
-      const messages = generationRepairMessages(batch, entries, request.parameters.profile_policy, request.parameters.local_prompt || '');
+      const messages = generationRepairMessages(batch, entries, request.parameters.profile_policy, request.parameters.local_prompt || '', request.parameters.location_reference);
+      if (batch.evidence?.plain && isCompleteProfilePolicy(request.parameters.profile_policy)) {
+        // Store and fingerprint the exact compact instruction sent to the provider.
+        // A plain excerpt has no model-facing source identifiers on either path.
+        const first=messages[0];
+        messages[0]={...first,content:(request.prompt_snapshot?.templates?.generation_repair?.value ?? first.content)
+          .replace('刷新已有卡若需来源则使用 {value,rationale,source_id,quote}。','')};
+      }
       const configuredRepairTokens = request.parameters?.max_tokens !== undefined ? Number(request.parameters.max_tokens) : 0;
       const maxTokens = configuredRepairTokens > 0 ? configuredRepairTokens : 0;
       savedRequest = {
@@ -1673,7 +1917,8 @@ export class GenerationService {
       try {
         response = await this.provider.request({
           ownerId, connection, purpose: 'character_generation', jobId: job.id, promptSnapshot: request.prompt_snapshot,
-          messages, maxTokens, temperature: request.parameters.temperature,
+          messages:batch.evidence?.plain ? messages.map(({role,content})=>({role,content})) : messages,
+          maxTokens, temperature: request.parameters.temperature,
           topP: request.parameters.top_p,
           enableThinking: request.parameters.enable_thinking,
           reasoningEffort: request.parameters.thinking_effort,
@@ -1692,50 +1937,12 @@ export class GenerationService {
       await saveBatchRepair(this.db, job.id, batchIndex, { status: 'response_saved', response, error: null });
     }
 
-    let repairs;
-      try { repairs = validateGenerationRepair(response, entries, request.parameters.profile_policy); }
-    catch (error) {
-      await saveBatchRepair(this.db, job.id, batchIndex, { status: 'failed', error: safeRepairError(error) });
-      return { failures: entries.map((entry) => ({ candidateIndex: entry.candidateIndex, error })) };
-    }
-
-    const repaired = [];
-    const failures = [];
-    for (const entry of entries) {
-      try {
-        const raw = applyGenerationRepair(entry.raw, repairs.get(entry.candidateIndex), batch.ranges, entry.candidateIndex);
-        const candidate = normalizeBackedCandidate(raw, batch.ranges, batchIndex, {
-          sparse: [CHARACTER_GENERATION_PROMPT_VERSION,'character_generation_v10','character_generation_v9', 'character_generation_v8', 'character_generation_v7', 'character_generation_v6'].includes(promptVersion),
-          complete: true,
-          completeness_mode: completenessModeForProfilePolicy(request.parameters.profile_policy),
-          candidate_names: request.scope.target_names || [],
-          specified_names: request.parameters.assistant_application_intent ? [] : request.scope.target_names || [],
-          local_prompt: request.parameters.local_prompt || '',
-          is_repair: true
-        });
-        const allowed = request.scope.target_names?.length ? new Set(request.scope.target_names) : null;
-        if (allowed && !allowed.has(candidate.character.fixed.name)) throw new HttpError(422, 'generation_target_mismatch', '该人物不是指定生成目标。');
-        repaired.push({ candidate, candidateIndex: entry.candidateIndex });
-      } catch (error) {
-        failures.push({ candidateIndex: entry.candidateIndex, error });
-      }
-    }
+    let outcome;
+    try { outcome = parseProfileRepairs({response,entries,batch,batchIndex,request,promptVersion,originalResponse}); }
+    catch (error) { outcome = {failures:entries.map(entry=>({candidateIndex:entry.candidateIndex,error}))}; }
+    const {failures}=outcome;
     await saveBatchRepair(this.db, job.id, batchIndex, { status: failures.length ? 'failed' : 'result_saved', error: failures.length ? safeRepairError(failures[0].error) : null });
-    return {
-      repaired: repaired.map(({ candidate, candidateIndex }) => ({
-        candidate,
-        candidateIndex,
-        response: {
-          model: originalResponse.model,
-          finish_reason: originalResponse.finish_reason,
-          usage: originalResponse.usage,
-          attempt_id: originalResponse.attempt_id,
-          repair_attempt_id: response.attempt_id || null,
-          repair_usage: response.usage || null
-        }
-      })),
-      failures
-    };
+    return outcome;
   }
 
   async enqueueInference(ownerId, { story_id, character_id, field, base_revision, connection_id = '', request_id = '' } = {}) {
@@ -1758,7 +1965,7 @@ export class GenerationService {
     const sourceRange = sourceRangeFromWindow(state.cursor?.active_window, document.id, document.source_revision);
     const requestId = String(request_id || randomUUID()).trim();
     if (!requestId || requestId.length > 200) throw new HttpError(400, 'request_id_invalid', '请求标识无效。');
-    const snapshot = safeConnection(await this.connections.snapshot(ownerId, connection_id, 'chat'));
+    const snapshot = safeConnection(await this.connections.snapshot(ownerId, connection_id, 'chat', {workspaceId:session.workspace_id}));
     const name = String(character.fixed?.name || character.name || '').trim();
     const request = {
       prompt_snapshot:await this.provider.snapshotPrompts?.(ownerId)||null,local_prompt:state.world.prompt||'',
@@ -1874,10 +2081,29 @@ export class GenerationService {
     if (!documentId) throw new HttpError(400, 'document_required', '请选择要提取角色资料的原文。');
     const document = await this.library.getDocument(ownerId, documentId);
     if (payload.document_revision && payload.document_revision !== document.source_revision) throw new HttpError(409, 'source_revision_changed', '原文版本已经变化，请刷新作品后重新选择生成范围。');
-    const sourceScope = cleanScope(payload, document);
-    const preview = await this.library.previewSourceScope(ownerId, sourceScope);
-    if (!preview.ranges?.length) throw new HttpError(422, 'source_scope_empty', '所选原文范围为空；没有调用模型。');
-    const snapshot = safeConnection(await this.connections.snapshot(ownerId, payload.connection_id || '', 'chat'));
+    let sourceScope = cleanScope(payload, document);
+    let regeneration = null;
+    if (payload.regenerate_candidate_id !== undefined) {
+      const prior = await this.getCandidate(ownerId, String(payload.regenerate_candidate_id));
+      const name = prior.data.character?.fixed?.name;
+      if (assistantIntent || payload.profile_policy !== 'refresh_existing' || !['ready','partial','applied'].includes(prior.status)
+          || prior.data_hash !== payload.base_data_hash || prior.document_id !== document.id || prior.source_revision !== document.source_revision
+          || !name || sourceScope.target_names.length !== 1 || sourceScope.target_names[0] !== name || Number(payload.candidate_limit) !== 1) {
+        throw new HttpError(409,'candidate_version_conflict','候选资料或原文已变化，请重新打开这张卡。');
+      }
+      const origin = prior.data.job_id && await this.db.get(
+        "SELECT json_extract(request_json,'$.scope') AS scope FROM jobs WHERE owner_id=? AND kind='generation' AND id=?",
+        [ownerId,prior.data.job_id]);
+      if (origin?.scope) {
+        const scope = JSON.parse(origin.scope);
+        if (scope.document_id !== document.id || scope.document_revision !== document.source_revision)
+          throw new HttpError(409,'source_revision_changed','原文版本已变化，请重新选择生成范围。');
+        sourceScope = cleanScope({...scope,target_names:[name]},document);
+      }
+      regeneration = {id:prior.id,data_hash:prior.data_hash,
+        ...(prior.data.specified_name===name?{specified_name:name}:{})};
+      if (!payload.workspace_id && prior.data.workspace_id) payload={...payload,workspace_id:prior.data.workspace_id};
+    }
     const requestId = String(payload.request_id || '').trim() || randomUUID();
     if (requestId.length > 200) throw new HttpError(400, 'request_id_invalid', '请求标识过长。');
     if (payload.local_prompt !== undefined && payload.local_prompt !== null && typeof payload.local_prompt !== 'string') {
@@ -1887,10 +2113,11 @@ export class GenerationService {
     if (Array.from(localPrompt).length > 4000) {
       throw new HttpError(400, 'generation_local_prompt_too_long', '本次补充要求不能超过 4000 个字符。');
     }
-    const candidateLimit = Math.max(1, Math.min(20, Math.trunc(Number(payload.candidate_limit) || 3)));
+    const candidateLimit = Math.max(1, Math.min(20, Math.trunc(Number(payload.candidate_limit) || sourceScope.target_names.length || 3)));
     const customSystem = !assistantIntent && typeof payload.custom_system_prompt === 'string' ? payload.custom_system_prompt : null;
     if (customSystem?.length > 32000) throw new HttpError(400,'prompt_text_invalid','角色生成提示词最多 32000 字符。');
-    const configureRounds = !assistantIntent && (payload.retry_count !== undefined || payload.multi_pick === true);
+    const configureRounds = !assistantIntent && (payload.retry_count !== undefined || payload.multi_pick === true ||
+      ((payload.profile_policy??'complete')==='complete' && (sourceScope.target_names.length>1 || Number(payload.candidate_limit)>1)));
     const retries = payload.retry_count ?? 0;
     if (configureRounds && (!Number.isSafeInteger(retries) || retries < 0 || retries >= Number.MAX_SAFE_INTEGER)) {
       throw new HttpError(400, 'generation_retry_invalid', '重试次数应为非负整数。');
@@ -1898,13 +2125,14 @@ export class GenerationService {
     const profilePolicy = normalizeEnqueuedProfilePolicy(payload.profile_policy);
     const complete = isCompleteProfilePolicy(profilePolicy);
     let workspaceId=payload.workspace_id || null;
-    let instanceContext=null,storyApplicationContext=null;
+    let instanceContext=null,storyApplicationContext=null,locationReference=null;
     if(payload.story_id){
       if(!this.stories)throw new HttpError(503,'story_store_unavailable','故事服务不可用。');
       const story=await this.stories.get(ownerId,String(payload.story_id));
       if(story.document_id!==document.id)throw new HttpError(422,'artifact_document_mismatch','角色和故事不属于同一作品。');
       workspaceId=story.workspace_id;
       const world = story.state.world || {};
+      if (complete) locationReference = generationLocations(world, requestId);
       instanceContext = profilePolicy === 'refresh_existing'
         ? { prompt: world.prompt || '', location: world.location, scene: world.scene, time: world.time, memories: world.memories || [], player: world.player }
         : { prompt: world.prompt || '', initialization_mode: 'new_character_initial_state_v1' };
@@ -1923,6 +2151,19 @@ export class GenerationService {
       await this.library.getWorkspace(ownerId,workspaceId);
       if(!await this.db.get('SELECT 1 AS ok FROM workspace_documents WHERE workspace_id=? AND document_id=?',[workspaceId,document.id]))throw new HttpError(409,'document_not_attached','作品不在当前工作区。');
     }
+    if (sourceScope.source_books!==undefined) {
+      if (sourceScope.workspace_id && sourceScope.workspace_id!==workspaceId)
+        throw new HttpError(409,'generation_workspace_changed','工作区已变化，请重新选择原文范围。');
+      sourceScope.workspace_id=workspaceId;
+    }
+    const preview = await this.library.previewSourceScope(ownerId, {...sourceScope,compact_preview:true});
+    if (!preview.ranges?.length) throw new HttpError(422, 'source_scope_empty', '所选原文范围为空；没有调用模型。');
+    if(preview.source_books) {
+      sourceScope.source_books=preview.source_books.map(({document_id,document_revision,selected_chapter_indices})=>
+        ({document_id,document_revision,selected_chapter_indices}));
+      sourceScope.selected_chapter_indices=preview.selected_chapter_indices;
+    }
+    const snapshot = safeConnection(await this.connections.snapshot(ownerId, payload.connection_id || '', 'chat', {workspaceId}));
     const enableThinking = payload.enable_thinking === true;
     const thinkingEffort = typeof payload.thinking_effort === 'string' && payload.thinking_effort ? payload.thinking_effort : null;
     const thinkingBudget = enableThinking
@@ -1949,11 +2190,13 @@ export class GenerationService {
       source_revision: document.source_revision,
       ...(payload.story_id?{session_id:String(payload.story_id)}:{}),
       scope: sourceScope,
+      ...(complete ? {source_context:sourceContext(snapshot,payload.context_window)} : {}),
       prompt_version: CHARACTER_GENERATION_PROMPT_VERSION,
       text_state_version: CHARACTER_TEXT_STATE_VERSION,
       connection_snapshot: snapshot,
       parameters: {
         candidate_limit: candidateLimit,
+        ...(regeneration ? {regeneration} : {}),
         ...(customSystem !== null ? { custom_system_prompt: customSystem } : {}),
         ...(configureRounds ? { retry_count: retries, multi_pick: payload.multi_pick === true } : {}),
         ...(localPrompt ? { local_prompt: localPrompt } : {}),
@@ -1965,6 +2208,7 @@ export class GenerationService {
         thinking_budget: thinkingBudget,
         profile_policy: profilePolicy,
         ...(complete?{instance_context:instanceContext}:{}),
+        ...(locationReference ? {location_reference:locationReference} : {}),
         ...(payload.story_id?{story_application_context:storyApplicationContext,replace_existing:payload.replace_existing===true}:{}),
         ...(assistantIntent ? { assistant_application_intent: structuredClone(assistantIntent) } : {})
       }
@@ -1973,8 +2217,78 @@ export class GenerationService {
     return { job_id: job.id, status: job.status, request_id: requestId };
   }
 
+  async #readSource({job,request,connection,promptVersion,ordinal,merge,messages,validate}) {
+    // -1 is the frozen name discovery, -2 records a confirmed context
+    // rejection. Neither overlaps normal candidate/repair slots (>= 0).
+    const index=-3-ordinal;
+    const key=digest(canonicalJson({source_revision:request.source_revision,request_id:request.request_id,
+      source_context:request.source_context,ordinal,merge,messages,promptVersion}));
+    const saved=await this.db.get('SELECT * FROM job_batches WHERE job_id=? AND batch_index=?',[job.id,index]);
+    if (saved && ['requesting','unknown'].includes(saved.status)) {
+      throw new HttpError(502,'provider_result_unknown','上次提取的请求结果未知，未自动重发。');
+    }
+    const previous=saved || (request.retry_of && await this.db.get('SELECT * FROM job_batches WHERE job_id=? AND batch_index=?',[request.retry_of,index]));
+    if(previous?.result_json && JSON.parse(previous.request_json).batch_key===key) {
+      const cached=JSON.parse(previous.result_json);
+      validate(cached);
+      if(!saved) await saveBatchResponse(this.db,job.id,index,key,promptVersion,cached);
+      return cached;
+    }
+    if(saved) throw new HttpError(409,'generation_source_plan_changed','上次的原文提取计划已发生变化，未重复提交。');
+    await saveBatchRequest(this.db,job.id,index,key,promptVersion);
+    try {
+      const result=await this.provider.request({
+        ownerId:job.owner_id,connection,purpose:'character_generation',jobId:job.id,
+        promptSnapshot:request.prompt_snapshot,messages,temperature:0.1,
+        maxTokens:request.parameters.max_tokens,enableThinking:false,jsonOutput:true,timeoutMs:120000
+      });
+      validate(result);
+      await saveBatchResponse(this.db,job.id,index,key,promptVersion,result);
+      return result;
+    } catch(error) {
+      if(error.code!=='provider_result_unknown') {
+        await this.db.run("UPDATE job_batches SET status='failed',error_json=?,updated_at=? WHERE job_id=? AND batch_index=?",
+          [JSON.stringify({code:error.code || 'generation_source_error'}),now(),job.id,index]);
+      }
+      throw error;
+    }
+  }
+
   async execute(job) {
     const request = job.request || JSON.parse(job.request_json || '{}');
+    if(!request.source_context || !isCompleteProfilePolicy(request.parameters.profile_policy)) return this.#generateCards(job,request,{});
+    const state={};
+    const fallbackKey=digest(canonicalJson([request.request_id,request.source_revision,request.source_context]));
+    const marker=await this.db.get('SELECT * FROM job_batches WHERE job_id=? AND batch_index=?',[job.id,-2])
+      || (request.retry_of && await this.db.get('SELECT * FROM job_batches WHERE job_id=? AND batch_index=?',[request.retry_of,-2]));
+    if(marker?.result_json && JSON.parse(marker.request_json).batch_key===fallbackKey) {
+      const saved=JSON.parse(marker.result_json);
+      state.smallerWindow=saved.window;
+      if(marker.job_id!==job.id) await saveBatchResponse(this.db,job.id,-2,fallbackKey,request.prompt_version,saved);
+    }
+    try {
+      try { return await this.#generateCards(job,request,state); }
+      catch(error) {
+        // Retry only a definitive input rejection before any accepted group.
+        // A timeout, an unknown result or a truncated reply never enters here.
+        if(error.code!=='provider_context_length_exceeded' || state.smallerWindow ||
+          state.coverage?.mode!=='direct' || state.coverage.covered_chars || ![-1,0].includes(state.pendingIndex)) throw error;
+        const reported=error.details?.context_window;
+        const window=Math.min(request.source_context.context_window,reported || Math.floor(state.estimatedTokens/2));
+        if(window<2048) throw error;
+        await saveBatchResponse(this.db,job.id,state.pendingIndex,'input_rejected',request.prompt_version,{input_rejected:true});
+        await saveBatchResponse(this.db,job.id,-2,fallbackKey,request.prompt_version,{window});
+        state.smallerWindow=window;
+        state.pendingIndex=null;
+        return await this.#generateCards(job,request,state);
+      }
+    } catch(error) {
+      if(state.coverage) error.details={...error.details,source_coverage:state.coverage};
+      throw error;
+    }
+  }
+
+  async #generateCards(job,request,sourceState) {
     const ownerId = job.owner_id;
     const assistantIntent = request.parameters?.assistant_application_intent || null;
     const completenessMode = completenessModeForProfilePolicy(request.parameters?.profile_policy);
@@ -2014,19 +2328,49 @@ export class GenerationService {
         try { return JSON.parse(item.data_json).usage; } catch { return null; }
       }).filter(Boolean);
       const usage = existingUsages.length ? mergeProviderUsage(existingUsages) : null;
-      return {status,candidate_ids:candidateIds,request_id:request.request_id,applications,...(usage ? { usage } : {})};
+      const coverage=JSON.parse(existing[0].data_json).source?.source_coverage;
+      return {status,candidate_ids:candidateIds,request_id:request.request_id,applications,...(coverage?{source_coverage:coverage}:{}),...(usage ? { usage } : {})};
     }
 
     const preview = await this.library.previewSourceScope(ownerId, { ...request.scope, document_revision: request.source_revision });
     if (preview.document_revision !== request.source_revision) throw new HttpError(409, 'source_revision_changed', '原文版本已变化；没有调用模型。');
     if (!preview.batches?.length) throw new HttpError(422, 'source_scope_empty', '所选原文范围为空；没有调用模型。');
     const connection = await this.connections.fromSnapshot(ownerId, request.connection_snapshot);
+    let material=null;
+    const joint=complete && request.source_context?.version>=2 && !assistantIntent;
+    const frozen_template=request.prompt_snapshot?.templates?.character_generation?.value;
+    if(request.source_context && complete) {
+      const names=request.scope.target_names || [];
+      const renderFinal=async evidence=>{
+        const params={...request.parameters,frozen_template,target_names:names,prompt_version:promptVersion,text_state_version:textStateVersion};
+        const messages=promptFor({ranges:[],evidence},0,1,params);
+        const localPrompt=evidence.plain?'':request.parameters.instance_context?.prompt||'';
+        const rendered=this.provider.prompts && request.prompt_snapshot
+          ? this.provider.prompts.apply(messages,{snapshot:request.prompt_snapshot,purpose:'character_generation',localPrompt})
+          : [...(localPrompt?[{role:'system',content:localPrompt}]:[]),...messages];
+        return rendered;
+      };
+      const progress=async (coverage,message)=>{
+        sourceState.coverage=coverage;
+        if(typeof this.jobs.get==='function' && (await this.jobs.get(ownerId,job.id)).cancel_requested) {
+          throw new HttpError(409,'cancelled','任务已取消。');
+        }
+        await this.jobs.event?.(ownerId,job.id,'progress',{stage:'character_source',source_coverage:coverage,
+          message:message+' · 原文覆盖率 '+Math.floor(coverage.coverage_ratio*100)+'% · '+coverage.covered_chars.toLocaleString('en-US')+' / '+coverage.total_chars.toLocaleString('en-US')+' 字'});
+      };
+      material=await prepareCharacterSource({preview,request,renderFinal,progress,smallerWindow:sourceState.smallerWindow,
+        read:args=>this.#readSource({job,request,connection,promptVersion,...args})});
+      sourceState.estimatedTokens=material.estimatedTokens;
+      // Only a single logical source goes through discovery and character
+      // generation. No candidate quota can stop extraction partway through.
+      preview.batches=[material];
+    }
     const normalized = [];
     const failedBatches = [];
     const completedBatches = new Set();
     const seenCandidateNames = new Set();
     let frozenTargets=request.scope.target_names||[];
-    if(!frozenTargets.length&&Number(request.parameters.candidate_limit)>3){
+    if(!joint&&!frozenTargets.length&&Number(request.parameters.candidate_limit)>3){
       const planKey=digest(canonicalJson({source_revision:request.source_revision,ranges:preview.ranges,limit:request.parameters.candidate_limit,task:'discover_character_names'}));
       let plan=await this.db.get('SELECT * FROM job_batches WHERE job_id=? AND batch_index=?',[job.id,-1]);
       if(!plan&&request.retry_of)plan=await this.db.get('SELECT * FROM job_batches WHERE job_id=? AND batch_index=?',[request.retry_of,-1]);
@@ -2034,7 +2378,9 @@ export class GenerationService {
       if(!discovered){
         if(plan&&['requesting','unknown'].includes(plan.status)&&!request.explicit_retry)throw new HttpError(502,'provider_result_unknown','名单发现结果未知，不会自动重发。');
         await saveBatchRequest(this.db,job.id,-1,planKey,promptVersion);
-        const result=await this.provider.request({ownerId,connection,purpose:'character_generation',jobId:job.id,promptSnapshot:request.prompt_snapshot,maxTokens:request.parameters.max_tokens,temperature:0,jsonOutput:true,timeoutMs:120000,messages:[{role:'system',content:'只从原文发现明确出现的人物姓名，返回 JSON {"names":["姓名"]}。不得生成角色卡，不得凑数，不得发明姓名。按原文首次出现排序，数量不超过 candidate_limit。'},{role:'user',content:canonicalJson({task:'discover_character_names',candidate_limit:request.parameters.candidate_limit,source_ranges:preview.ranges.map(({text})=>({text}))})}]});
+        sourceState.pendingIndex=-1;
+        const result=await this.provider.request({ownerId,connection,purpose:'character_generation',jobId:job.id,promptSnapshot:request.prompt_snapshot,maxTokens:request.parameters.max_tokens,temperature:0,jsonOutput:true,timeoutMs:120000,messages:[{role:'system',content:'只从原文发现明确出现的人物姓名，返回 JSON {"names":["姓名"]}。不得生成角色卡，不得凑数，不得发明姓名。按原文首次出现排序，数量不超过 candidate_limit。'},{role:'user',content:canonicalJson({task:'discover_character_names',candidate_limit:request.parameters.candidate_limit,source_ranges:material?.evidence.notes?material.evidence.promptRanges:preview.ranges.map(({text})=>({text})),...(material?.evidence.notes?{source_notes:material.evidence.notes}:{})})}]});
+        sourceState.pendingIndex=null;
         if(['length','max_tokens'].includes(result.finish_reason))throw new HttpError(422,'generation_discovery_truncated','发现名单输出被截断，未冻结名单。');
         let names;
         try{names=JSON.parse(result.content).names;}catch{throw new HttpError(422,'generation_discovery_invalid','发现名单返回格式无效。');}
@@ -2050,7 +2396,7 @@ export class GenerationService {
     for (let bIndex = 0; bIndex < preview.batches.length; bIndex += 1) {
       const textBatch = preview.batches[bIndex];
       const targetNames = frozenTargets;
-      if (Array.isArray(targetNames) && targetNames.length > 3) {
+      if (!joint && Array.isArray(targetNames) && targetNames.length > 3) {
         const targetChunks = chunkTargetNames(targetNames);
         for (const chunk of targetChunks) {
           executionBatches.push({
@@ -2067,9 +2413,12 @@ export class GenerationService {
         });
       }
     }
+    const perRound = Math.min(request.parameters.candidate_limit, frozenTargets.length || MAX_CANDIDATES);
+    // One initial call for all names. Each successful but incomplete reply
+    // can require one more slot, bounded by the number still missing.
+    if(joint && usePlan) while(executionBatches.length<perRound) executionBatches.push(executionBatches[0]);
     const batchesPerRound = executionBatches.length;
     const batchCount = batchesPerRound * rounds;
-    const perRound = Math.min(request.parameters.candidate_limit, frozenTargets.length || MAX_CANDIDATES);
     const nameKey = name => String(name).trim().normalize('NFC').toLocaleLowerCase();
     const roundOf = index => Math.floor(index / batchesPerRound) + 1;
     const roundStats = [];
@@ -2115,14 +2464,16 @@ export class GenerationService {
           document_id: request.document_id,
           document_revision: request.source_revision,
           scope_mode: preview.mode || request.scope.mode,
+          ...(preview.source_books?{source_books:preview.source_books}:{}),
           selected_chapter_indices: preview.selected_chapter_indices || [],
           batch_index: candidate.batch_index,
           ...(usePlan ? { round: roundOf(candidate.batch_index), max_rounds: rounds, multi_pick: multiPick } : {}),
           batch_count: batchCount,
+          ...(material?{source_coverage:material.coverage}:{}),
           total_range_count: preview.ranges.length,
           successful_batch_count: completedBatches.size,
           completed_range_count: preview.batches.reduce((count, batch, index) => count + ([...completedBatches].some((group)=>executionBatches[group % batchesPerRound].batchIndex===index) ? batch.ranges.length : 0), 0),
-          coverage_ratio: Number((preview.batches.reduce((count, batch, index) => count + ([...completedBatches].some((group)=>executionBatches[group % batchesPerRound].batchIndex===index) ? batch.ranges.length : 0), 0) / Math.max(1, preview.ranges.length)).toFixed(6)),
+          coverage_ratio: material ? material.coverage.coverage_ratio : Number((preview.batches.reduce((count, batch, index) => count + ([...completedBatches].some((group)=>executionBatches[group % batchesPerRound].batchIndex===index) ? batch.ranges.length : 0), 0) / Math.max(1, preview.ranges.length)).toFixed(6)),
           raw_hit_count: preview.raw_hit_count ?? 0,
           unique_hit_count: preview.unique_hit_count ?? 0,
           merged_range_count: preview.merged_range_count ?? preview.ranges.length,
@@ -2162,16 +2513,22 @@ export class GenerationService {
       const beforeRound = normalized.length;
       const firstFailure = failedBatches.length;
       const pending = () => Math.max(0, perRound - seenCandidateNames.size);
+      let priorCount=-1;
       for (let slot = 0; slot < batchesPerRound; slot++) {
+        if(joint && slot && priorCount===seenCandidateNames.size) break;
+        priorCount=seenCandidateNames.size;
         const index = round * batchesPerRound + slot;
+        if(joint && typeof this.jobs.get==='function' && (await this.jobs.get(ownerId,job.id)).cancel_requested) throw new HttpError(409,'cancelled','任务已取消。');
         const { batch, targetNames: plannedNames } = executionBatches[slot];
         if (usePlan && !pending()) break;
         const targetNames = usePlan ? plannedNames.filter(name => !seenCandidateNames.has(nameKey(name))).slice(0,pending()) : plannedNames;
         if (usePlan && plannedNames.length && !targetNames.length) continue;
         const groupLimit = targetNames.length ? Math.min(targetNames.length,request.parameters.candidate_limit) : (usePlan ? pending() : request.parameters.candidate_limit);
-        const evidence = buildGenerationEvidence(batch.ranges);
+        const evidence = batch.evidence || buildGenerationEvidence(batch.ranges);
+        const exclude_names=joint && !frozenTargets.length ? normalized.slice(multiPick?beforeRound:0).map(({candidate})=>candidate.character.fixed.name) : [];
         try {
-          const batchKey = digest(canonicalJson({ request_id: request.request_id, source_revision: request.source_revision, ranges: batch.ranges, parameters: {...request.parameters,candidate_limit:groupLimit}, target_names: targetNames, prompt_version: promptVersion }));
+          const batchKey = digest(canonicalJson({ request_id: request.request_id, source_revision: request.source_revision,
+            ...(material?{source_context:request.source_context,notes:evidence.notes||null,exclude_names}:{}),ranges: batch.ranges, parameters: {...request.parameters,candidate_limit:groupLimit}, target_names: targetNames, prompt_version: promptVersion }));
           let saved = await this.db.get('SELECT * FROM job_batches WHERE job_id=? AND batch_index=?', [job.id, index]);
           if (!saved && request.retry_of) saved = await this.db.get('SELECT * FROM job_batches WHERE job_id=? AND batch_index=?', [request.retry_of, index]);
           let response = saved?.result_json && JSON.parse(saved.request_json).batch_key === batchKey ? JSON.parse(saved.result_json) : null;
@@ -2180,6 +2537,7 @@ export class GenerationService {
             (saved.repair_status === 'failed' && saved.repair_result_json)
             || (!saved.repair_result_json && (['requesting', 'unknown', 'failed'].includes(saved.repair_status) || saved.repair_request_json))
           ));
+          const priorRejectedRepair = inheritedRepairNeedsNewAttempt && saved?.repair_status==='failed' ? saved : null;
           const hasSavedRepairAttempt = Boolean(saved?.repair_request_json || saved?.repair_result_json || saved?.repair_status) && !inheritedRepairNeedsNewAttempt;
           if (response && request.explicit_retry && !hasSavedRepairAttempt && !inheritedRepairNeedsNewAttempt) {
             try {
@@ -2189,9 +2547,9 @@ export class GenerationService {
                 && previous.candidates.length<=request.parameters.candidate_limit
                 && previous.candidates.every(raw=>{
                   try {
-                    const resolved=resolveGenerationEvidence(complete ? adaptCandidateToStandardShape(raw) : raw,evidence.catalog,{complete});
+                    const resolved=resolveCard(raw,evidence,complete);
                     normalizeBackedCandidate(resolved,batch.ranges,index,{sparse:true,complete,completeness_mode:completenessMode,
-                      candidate_names:previousNames,specified_names:assistantIntent ? [] : request.scope.target_names || [],local_prompt:request.parameters.local_prompt || ''});
+                      candidate_names:previousNames,specified_names:specifiedNames(request),local_prompt:request.parameters.local_prompt || ''});
                     return true;
                   } catch (error) {
                     // Preserve good fields and let the normal missing-field pass handle this row.
@@ -2204,9 +2562,10 @@ export class GenerationService {
           if (!response) {
             if (saved?.job_id === job.id && ['requesting', 'unknown'].includes(saved.status)) throw new HttpError(502, 'provider_result_unknown', '原始角色生成请求结果未知；不会自动重发。');
             await saveBatchRequest(this.db, job.id, index, batchKey, promptVersion);
+            sourceState.pendingIndex=index;
             response = await this.provider.request({
-              ownerId, connection, purpose: 'character_generation', jobId: job.id, promptSnapshot: request.prompt_snapshot, localPrompt: request.parameters.instance_context?.prompt||'',
-              messages: promptFor(batch, index, batchCount, { ...request.parameters, candidate_limit:groupLimit, target_names: targetNames, prompt_version: promptVersion, text_state_version: textStateVersion }),
+              ownerId, connection, purpose: 'character_generation', jobId: job.id, promptSnapshot: request.prompt_snapshot, localPrompt: evidence.plain?'':request.parameters.instance_context?.prompt||'',
+              messages: promptFor(batch, index, batchCount, { ...request.parameters, frozen_template, exclude_names, candidate_limit:groupLimit, target_names: targetNames, prompt_version: promptVersion, text_state_version: textStateVersion }),
               maxTokens: request.parameters.max_tokens, temperature: request.parameters.temperature,
               topP: request.parameters.top_p,
               enableThinking: request.parameters.enable_thinking,
@@ -2223,6 +2582,8 @@ export class GenerationService {
             await saveBatchResponse(this.db, job.id, index, batchKey, promptVersion, response, inheritedRepairState);
             saved = await this.db.get('SELECT * FROM job_batches WHERE job_id=? AND batch_index=?', [job.id, index]);
           }
+          sourceState.pendingIndex=null;
+          if(material) sourceState.coverage=material.coverage;
           let parsed;
           try { parsed = parseGenerationOutput(response.content); }
           catch (error) {
@@ -2235,10 +2596,20 @@ export class GenerationService {
           if (parsed.candidates.length > limit) failedBatches.push({ batch_index: index, code: 'generation_candidate_limit' });
           const needsRepair = [];
           const candidateNames = [...new Set([...(targetNames || []), ...parsed.candidates.map(rawCandidateName).filter(Boolean)])];
-          for (const [candidateIndex, raw] of parsed.candidates.slice(0, limit).entries()) {
+          // A model can repeat an already completed name before the missing
+          // one. Consume quota only for relevant unique names and keep the
+          // original index for any subsequent field-only repair.
+          const submittedNames=new Set();
+          for (const [candidateIndex, raw] of parsed.candidates.entries()) {
+            if(joint) {
+              if (submittedNames.size>=limit) break;
+              const name=rawCandidateName(raw) || String(raw?.fixed?.name ?? raw?.name ?? '').trim();
+              const key=nameKey(name);
+              if (name && (seenCandidateNames.has(key) || submittedNames.has(key) || (targetNames.length && !targetNames.includes(name)))) continue;
+            } else if(candidateIndex>=limit) break;
             let resolved;
             try {
-              resolved = resolveGenerationEvidence(complete ? adaptCandidateToStandardShape(raw) : raw, evidence.catalog, { complete });
+              resolved = resolveCard(raw,evidence,complete);
               const rawCard = resolved.character ?? resolved.card ?? {};
               const rawFixed = isRecord(rawCard.fixed) ? rawCard.fixed : rawCard;
               const rawName = rawFixed.name ?? rawCard.name;
@@ -2249,13 +2620,14 @@ export class GenerationService {
             complete,
             completeness_mode: completenessMode,
             candidate_names: candidateNames,
-            specified_names: assistantIntent ? [] : request.scope.target_names || [],
+            specified_names: specifiedNames(request),
             local_prompt: request.parameters.local_prompt || ''
           });
               if (allowedNames && !allowedNames.has(candidate.character.fixed.name)) throw new HttpError(422, 'generation_target_mismatch', '该人物不是指定生成目标。');
               const candidateNormName = String(candidate.character.fixed.name).trim().normalize('NFC').toLocaleLowerCase();
               if (seenCandidateNames.has(candidateNormName)){failedBatches.push({batch_index:index,code:'generation_duplicate_character',name:candidate.character.fixed.name});continue;}
               seenCandidateNames.add(candidateNormName);
+              submittedNames.add(candidateNormName);
               if (assistantIntent?.intent === 'add') candidate.logical_key = `assistant:${request.session_id}:${digest(request.request_id).slice(0, 24)}:${digest(candidate.character.fixed.name).slice(0, 12)}`;
               if (assistantIntent?.intent === 'refresh') {
                 const aliases = request.parameters?.story_application_context?.artifact_aliases || [];
@@ -2266,14 +2638,17 @@ export class GenerationService {
               completedBatches.add(index);
             } catch (error) {
               const paths = complete ? repairableProfilePaths(error) : [];
-              if (paths.length && resolved) needsRepair.push({ candidateIndex, raw: resolved, paths });
+              if (paths.length && resolved) {
+                needsRepair.push({ candidateIndex, raw: resolved, paths });
+                submittedNames.add(nameKey(rawCandidateName(resolved)));
+              }
               else failedBatches.push(diagnostic(error, index, candidateIndex));
             }
           }
           if (needsRepair.length) {
             const repair = await this.#repairBatchCandidates({
               job, request, ownerId, connection, batch, batchIndex: index, batchKey, promptVersion,
-              entries: needsRepair, savedBatch: saved, originalResponse: response
+              entries: needsRepair, savedBatch: saved, priorRejectedRepair, originalResponse: response
             });
             for (const item of repair.repaired || []) {
               const name=String(item.candidate.character.fixed.name).trim().normalize('NFC').toLocaleLowerCase();
@@ -2286,6 +2661,7 @@ export class GenerationService {
             for (const item of repair.failures || []) failedBatches.push(diagnostic(item.error, index, item.candidateIndex));
           }
         } catch (error) {
+          if(error?.code==='provider_context_length_exceeded') throw error;
           failedBatches.push(diagnostic(error, index));
           if (error?.code === 'provider_result_unknown') {
             stopped = true;
@@ -2296,7 +2672,8 @@ export class GenerationService {
         }
         await persistNormalized();
         if (typeof this.jobs.event === 'function') await this.jobs.event(ownerId,job.id,'progress',{
-          stage:'characters', completed_batches:index+1, total_batches:batchCount,
+          stage:'characters', ...(material?{source_coverage:sourceState.coverage,
+            message:'原文覆盖率 '+Math.floor(sourceState.coverage.coverage_ratio*100)+'% · 已生成 '+normalized.length+' 人'+(pending()?'，尚缺 '+pending()+' 人':'')}:{}), completed_batches:index+1, total_batches:batchCount,
           round:round+1, max_rounds:rounds, completed_candidates:normalized.length,
           completed_names:[...seenCandidateNames], target_names:frozenTargets
         });
@@ -2305,6 +2682,11 @@ export class GenerationService {
           stopped = true;
           break;
         }
+      }
+      if(joint && !pending() && !stopped) {
+        // A recovered short answer has no outstanding name quota.
+        const remaining=failedBatches.slice(firstFailure).filter(item=>!['generation_target_mismatch','generation_duplicate_character','generation_candidate_limit'].includes(item.code));
+        failedBatches.splice(firstFailure,failedBatches.length-firstFailure,...remaining);
       }
       roundStats.push({ round:round+1, generated:normalized.length-beforeRound, missing:pending() });
       if (multiPick && pending() && failedBatches.length === firstFailure) {
@@ -2328,7 +2710,7 @@ export class GenerationService {
         });
       }
     }
-    if(!request.scope.target_names?.length&&smallGroups&&frozenTargets.length<request.parameters.candidate_limit)failedBatches.push({batch_index:-1,code:'generation_source_names_insufficient',expected_limit:request.parameters.candidate_limit,available_names:frozenTargets});
+    if(!joint&&!request.scope.target_names?.length&&smallGroups&&frozenTargets.length<request.parameters.candidate_limit)failedBatches.push({batch_index:-1,code:'generation_source_names_insufficient',expected_limit:request.parameters.candidate_limit,available_names:frozenTargets});
     if (!normalized.length) {
       const unknown = failedBatches.some((batch) => batch.code === 'provider_result_unknown');
       const providerFailure = failedBatches.find((batch) => batch.code.startsWith('provider_'));
@@ -2369,6 +2751,7 @@ export class GenerationService {
       if (batchUsages.length) usage = mergeProviderUsage(batchUsages);
     }
     return { status:applications.some((item)=>item.status==='pending')?'partial':status, candidate_ids: candidateIds, request_id: request.request_id, failed_batches: failedBatches, applications,
+      ...(material?{source_coverage:sourceState.coverage}:{}),
       ...(usePlan ? { rounds: roundStats, multi_pick: multiPick } : {}), ...(usage ? { usage } : {}) };
   }
 
@@ -2429,7 +2812,7 @@ export class GenerationService {
     return { ...row, data: JSON.parse(row.data_json), data_hash: digest(row.data_json) };
   }
 
-  async editCandidate(ownerId, id, payload = {}) {
+  async editCandidate(ownerId, id, payload = {}, revisionGuard = null) {
     const candidate = await this.getCandidate(ownerId, id);
     if (candidate.status === 'applied') {
       throw new HttpError(409, 'candidate_already_applied', '候选已应用到名册，不可编辑。');
@@ -2513,12 +2896,16 @@ export class GenerationService {
       const old = candidate.data.character.variable?.memories || [];
       const entries = updatedCharacter.variable.memories;
       if (!Array.isArray(entries)) throw new HttpError(422,'memory_invalid','记忆必须为列表。');
-      updatedCharacter.variable.memories = entries.map(entry=>{
+      updatedCharacter.variable.memories = entries.map((entry,index)=>{
         const text = typeof entry==='string' ? entry.trim() : String(entry?.text||'').trim();
         if (!text || Array.from(text).length>240) throw new HttpError(422,'memory_invalid','每条记忆限 1 至 240 字。');
         const prior=old.find(item=>item?.id && item.id===entry?.id || (item?.text??item)===text);
         if (prior && (prior.text??prior)===text) return structuredClone(prior);
-        return {id:prior?.id || randomUUID(),source:'manual',text};
+        // Only the internal confirmation guard can allocate an ID in advance.
+        // Never trust an ID supplied by an ordinary edit request or a model.
+        const added=index>=old.length && revisionGuard?.expectedCharacter?.variable?.memories?.[index];
+        const assigned=added?.source==='manual' && added.text===text && added.id===entry?.id ? added.id : null;
+        return {id:prior?.id || assigned || randomUUID(),source:'manual',text};
       });
     }
     const conversion = toGroupedCard(updatedCharacter);
@@ -2529,6 +2916,9 @@ export class GenerationService {
       throw new HttpError(422, 'candidate_card_invalid', '编辑后的角色卡格式无效。', { diagnostics: cardValidation.diagnostics });
     }
 
+    if (revisionGuard && !sameCanonicalValue(grouped, revisionGuard.expectedCharacter)) {
+      throw new HttpError(409, 'candidate_preview_conflict', '角色卡规范化后与确认的预览不一致，未保存修改。');
+    }
     const changedPaths = changedCardPaths(candidate.data.character || {}, grouped);
     const editableRoots = ['fixed', 'temporary', 'variable', 'media'];
     const unsupportedChanges = changedPaths.filter((path) => !editableRoots.some((root) => path === root || path.startsWith(`${root}.`)));
@@ -2563,9 +2953,21 @@ export class GenerationService {
       source: 'manual',
       changed_paths: changedPaths
     };
+    // A generated edit may have waited for confirmation while the candidate,
+    // its source or its bound story changed. Check those pins in the same CAS.
+    const guards = ['status=?'];
+    const pins = [revisionGuard?.status ?? candidate.status];
+    if (revisionGuard) {
+      guards.push('document_id=? AND source_revision=? AND EXISTS (SELECT 1 FROM documents d WHERE d.id=generation_candidates.document_id AND d.owner_id=generation_candidates.owner_id AND d.source_revision=generation_candidates.source_revision)');
+      pins.push(revisionGuard.document_id, revisionGuard.source_revision);
+      if (revisionGuard.story_id) {
+        guards.push('EXISTS (SELECT 1 FROM sessions s WHERE s.owner_id=generation_candidates.owner_id AND s.id=? AND s.current_revision_id=? AND s.current_branch_id=? AND s.deleted_at IS NULL)');
+        pins.push(revisionGuard.story_id, revisionGuard.revision_id, revisionGuard.branch_id);
+      }
+    }
     const update = await this.db.run(
-      "UPDATE generation_candidates SET data_json=? WHERE id=? AND owner_id=? AND status IN ('ready','partial') AND data_json=?",
-      [newDataJson, id, ownerId, candidate.data_json]
+      "UPDATE generation_candidates SET data_json=? WHERE id=? AND owner_id=? AND status IN ('ready','partial') AND data_json=? AND " + guards.join(' AND '),
+      [newDataJson, id, ownerId, candidate.data_json, ...pins]
     );
     if (update?.changes !== 1) {
       throw new HttpError(409, 'candidate_version_conflict', '候选资料已被其他操作修改，请刷新后重试。');
@@ -2580,6 +2982,9 @@ export class GenerationService {
     if (base_revision == null || !Number.isSafeInteger(Number(base_revision)) || Number(base_revision) < 0) throw new HttpError(400, 'base_revision_required', '应用候选时必须提供当前角色版本。');
     const document = await this.library.getDocument(ownerId, candidate.document_id);
     if (document.source_revision !== candidate.source_revision) throw new HttpError(409, 'source_revision_changed', '候选引用的原文版本已变化，不能应用。');
+    if (candidate.data.source?.source_books?.length) {
+      await this.library.generationBooks(ownerId,candidate.data.workspace_id,document,candidate.data.source.source_books);
+    }
     let logicalKey = String(candidate.data.logical_key || '').trim();
     if (!logicalKey || logicalKey.length > 240) throw new HttpError(409, 'candidate_key_invalid', '角色候选逻辑键无效。');
     let current = await this.db.get(`SELECT a.*,x.deleted_at AS alias_deleted_at,x.metadata_revision AS alias_metadata_revision FROM artifact_aliases x JOIN artifacts a ON a.id=x.artifact_id
@@ -2754,11 +3159,10 @@ export class GenerationService {
       world.characters[targetIndex] = refreshStoryCharacter(world.characters[targetIndex], characterData, { branchId: story.current_branch_id });
     } else {
       if (world.characters.some((item) => String(item.id) === String(characterData.id))) throw new HttpError(409, 'character_id_conflict', '候选角色 ID 已在名册中；没有应用。');
-      characterData.location = characterData.location || structuredClone(characterData.temporary?.location || world.location || null);
       characterData.present = payload.present !== false;
+      placeNewRosterCharacter(world, characterData);
       if (characterData.temporary) characterData.temporary.present = characterData.present;
-      const mode = payload.scene_participation_mode === 'remote' ? 'remote' : characterData.present ? 'local' : 'none';
-      characterData.sceneParticipation = { mode };
+      if (payload.scene_participation_mode === 'remote') characterData.sceneParticipation = { mode: 'remote' };
       world.characters.push(characterData);
     }
     world.known_character_ids = world.characters.map((item) => String(item.id));

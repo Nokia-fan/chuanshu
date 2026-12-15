@@ -6,9 +6,9 @@
   <meta name="color-scheme" content="light dark">
   <title>穿书</title>
   <link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
-  <link rel="stylesheet" href="/assets/styles.css?v=20261211_move_04">
+  <link rel="stylesheet" href="/assets/styles.css?v=20261215_expression">
   <link rel="stylesheet" href="/assets/portrait-sidebar-layout.css?v=20261028_01">
-  <script type="module" src="/assets/app.mjs?v=20261211_move_04"></script>
+  <script type="module" src="/assets/app.mjs?v=20261215_expression"></script>
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -93,86 +93,64 @@
           <div class="view-toolbar story-toolbar"><div><p class="eyebrow">SOURCE-GUIDED ROLEPLAY</p><div class="story-title-row"><h1 id="story-title">故事扮演</h1><button id="story-rename-button" class="quiet-button compact hidden" type="button" title="修改当前故事存档名称">改名</button><button id="story-delete-button" class="quiet-button compact danger-text hidden" type="button" title="删除当前故事存档">删除</button></div></div><div class="toolbar-actions"><span id="story-save-state" class="status-pill">未选择故事</span><div id="story-mode-switch" class="mode-switch hidden" role="group" aria-label="故事工作模式"><button type="button" data-story-mode="roleplay" aria-controls="story-roleplay-panel" class="active" aria-pressed="true">扮演</button><button type="button" data-story-mode="assistant" aria-controls="story-assistant-panel" aria-pressed="false">互动助手</button></div></div></div>
           <div id="story-create-card" class="card story-create-card">
             <h2>开始故事</h2><label class="book-switch" hidden>故事原作<select data-book-switch="create" aria-label="选择故事原作"></select></label><p class="muted">故事会固定当前原文版本。阅读不会推进故事；只有提交回合会产生新修订。</p>
-            <div class="form-grid"><label>起始章节<select id="story-start-chapter"></select></label><label>玩家姓名<input id="player-name" maxlength="120" value="玩家"></label><label>故事起始时间<input id="story-initial-time" type="datetime-local"></label><label>推进划分方式<select id="story-step-mode"><option value="chars" selected>按字数步长</option><option value="paragraphs">按段落步长</option></select></label><label id="story-step-chars-wrap">每轮推进字数<input id="story-window-size" type="number" min="50" max="10000" step="50" value="840" placeholder="例如 840 或 1200"></label><label id="story-step-paragraphs-wrap" class="hidden">每轮推进段落数<input id="story-step-paragraphs" type="number" min="1" max="20" step="1" value="1" placeholder="例如 1 或 2 段"></label><label class="span-two">玩家身份 / 背景<textarea id="player-background" rows="2" maxlength="2000"></textarea></label><label class="span-two">每回合补充提示<textarea id="story-author-prompt-seed" rows="3" maxlength="12000" placeholder="写希望每次扮演都遵守的表达或互动要求；角色资料和原文仍以作品内容为准。"></textarea></label><p class="hint span-two">支持按字数或按段落推进原文；补充提示会随每次回合发给模型；不会替代角色卡或解锁后文事实。</p></div>
-            <section class="card-library"><div class="section-heading"><div><h3>作品角色卡</h3><p class="muted tiny">打开仓库可选用本工作区其他作品的角色卡、候选或模板。每个存档独立保存角色变化。</p></div><div class="inline-actions"><button id="prestory-open-character-generation" class="secondary-button" type="button">按原文生成角色</button><button id="prestory-open-candidate-depot" class="quiet-button" type="button">📦 候选仓库</button><button id="new-character-card" class="quiet-button" type="button">新建角色卡</button><button id="refresh-cards" class="quiet-button" type="button">刷新</button></div></div>
-              <div id="chosen-workspace-roles" class="inline-actions" aria-label="新故事已选工作区角色"></div>
-              <div id="story-card-library" class="character-state-list"><p class="muted tiny">先选择作品。</p></div>
-              <details id="character-card-editor" class="card-editor"><summary>角色卡编辑器</summary>
-                <p class="hint">固定资料记录长期身份与背景；当前状态、关系、服装和记忆属于剧情变量。编辑旧卡时会保留未展示扩展字段；原文生成资料仍须审核。</p>
-                <section class="card-form-section">
-                  <h3>固定资料</h3>
-                  <div class="form-grid">
-                    <label>角色名称<input id="card-name" autocomplete="off"></label><label>稳定编号<input id="card-id" maxlength="120" autocomplete="off"></label>
-                    <label>身份 / 角色<input id="card-role"></label><label>性别<input id="card-gender"></label>
-                    <label>年龄<input id="card-age"></label><label>MBTI<input id="card-mbti"></label>
-                    <label>性格关键词<input id="card-personality" placeholder="用逗号或顿号分隔"></label><label>身份关键词<textarea id="card-identity" rows="1"></textarea></label>
-                    <label>动态社会身份<input id="card-social-identity" maxlength="400"></label><label>发色<input id="card-hair-color"></label>
-                    <label class="span-two">简介（身份与他人印象）<textarea id="card-description" rows="2"></textarea></label>
-                    <label class="span-two">背景与来历<textarea id="card-background" rows="3"></textarea></label>
-                    <label class="span-two">外貌<textarea id="card-appearance" rows="2" placeholder="脸型、五官和颜值印象"></textarea></label>
-                    <label class="span-two">身材<textarea id="card-body" rows="2"></textarea></label>
-                    <label class="span-two">初次出场 / 开场消息<textarea id="card-first-message" rows="2"></textarea></label>
-                  </div>
-                </section>
-                <section class="card-form-section">
-                  <h3>动态状态</h3>
-                  <div class="form-grid">
-                    <label>当前行为<textarea id="card-behavior" rows="2" maxlength="2000"></textarea></label><label>表情描述<textarea id="card-expression" rows="2" maxlength="1000"></textarea></label>
-                    <label>上半身动作<input id="card-pose-upper" maxlength="600"></label><label>下半身动作<input id="card-pose-lower" maxlength="600"></label>
-                    <label class="span-two">手持物<input id="card-holding-item" maxlength="1000"></label>
-                    <label class="span-two">心理 / 短时情绪<textarea id="card-psychology" rows="2" maxlength="2000"></textarea></label>
-                  </div>
-                </section>
-                <section class="card-form-section">
-                  <h3>可变 · 关系与外观</h3>
-                  <div class="form-grid">
-                    <label>当前发型<input id="card-hair-style" maxlength="400"></label>
-                    <label class="span-two">对玩家的当前态度<textarea id="card-attitude" rows="2" maxlength="2000"></textarea></label>
-                    <label>好感度<input id="card-affection" type="number" min="-100" max="100" step="1"></label><label>信任度<input id="card-trust" type="number" min="0" max="100" step="1"></label><label>熟悉度<input id="card-familiarity" type="number" min="0" max="100" step="1"></label>
-                  </div>
-                </section>
-                <section class="card-form-section">
-                  <h3>可变 · 八层服装</h3>
-                  <div id="card-clothing-legacy-note" class="span-two character-legacy-clothing hidden" role="status"></div>
-                  <label class="span-two character-clothing-confirm hidden" id="card-clothing-confirm-wrap"><input id="card-clothing-confirm-conversion" type="checkbox"> 我确认把旧版衣着原文保存在修订记录，并将新状态按八层保存</label>
-                  <div class="form-grid clothing-layer-grid">
-                    <label>内衣<input id="card-clothing-underwear" maxlength="400"></label><label>内裤<input id="card-clothing-underpants" maxlength="400"></label>
-                    <label>上装<input id="card-clothing-top" maxlength="400"></label><label>下装<input id="card-clothing-bottom" maxlength="400"></label>
-                    <label>外套<input id="card-clothing-outerwear" maxlength="400"></label><label>袜子<input id="card-clothing-socks" maxlength="400"></label>
-                    <label>鞋<input id="card-clothing-shoes" maxlength="400"></label><label>其他<input id="card-clothing-other" maxlength="400"></label>
-                  </div>
-                </section>
-                <section class="card-form-section">
-                  <h3>角色记忆</h3><p class="muted tiny">往事与秘密单独记录。可逐行修订、添加，或将数条合为一条。</p>
-                  <label>私密记忆（开局即知，每行一条）<textarea id="card-memories" rows="4"></textarea></label><div id="card-possibilities" class="possibility-editor"></div>
-                </section>
-                <section class="card-form-section">
-                  <h3>亲密记录</h3>
-                  <div id="card-intimacy-editor"></div><label hidden>亲密记录 JSON<textarea id="card-intimacy-json" rows="3" spellcheck="false"></textarea></label>
-                </section>
-                <section class="card-form-section">
-                  <h3>补充资料</h3>
-                  <div class="form-grid">
-                    <label class="span-two">特殊状态 JSON<textarea id="card-effects-json" rows="3" spellcheck="false"></textarea></label>
-                    <label class="span-two">其他补充 JSON<textarea id="card-extra-json" rows="3" spellcheck="false"></textarea></label>
-                  </div>
-                </section>
-                <div class="inline-actions"><button id="sync-character-card-form" class="quiet-button" type="button">同步表单到卡片数据</button><button id="save-character-card" class="secondary-button" type="button">保存角色卡新修订</button><button id="save-card-template" class="quiet-button" type="button">保存所选卡为模板</button></div>
-                <details class="advanced-editor"><summary>高级：完整角色卡 JSON</summary><p class="hint">保留未识别扩展字段、字段证据和兼容信息。直接修改 JSON 后保存即可；表单不会覆盖未展示字段。</p><label>完整角色卡<textarea id="character-json-editor" rows="12" spellcheck="false" placeholder='{"id":"character-id","fixed":{"name":"角色名","gender":"未知"},"temporary":{},"variable":{},"extra":{}}'></textarea></label></details>
-              </details>
+            <div class="form-grid"><label>起始章节<select id="story-start-chapter"></select></label><label>玩家姓名<input id="player-name" maxlength="120" value="玩家"></label><label>故事起始时间<input id="story-initial-time" type="datetime-local"></label>
+              <label>起始地点（可选）<input id="story-initial-location" type="text" autocomplete="off" placeholder="留空自动定位，如 陈家 / 客厅"></label>
+              <label>思考强度<select id="story-initial-thinking-effort"><option value="none">关闭</option><option value="low">低</option><option value="high">高</option><option value="max">最高</option><option value="auto" selected>跟随连接（默认）</option></select></label>
+              <label>原文推进方式<select id="story-step-mode"><option value="chars" selected>按字数步长</option><option value="paragraphs">按段落步长</option><option value="codepoints">按码点推进（AI 判定）</option></select></label><label>模型原文窗口（码点）<input id="story-initial-model-window" type="number" min="50" max="20000" step="1" value="2000" inputmode="numeric" required></label><label id="story-step-chars-wrap">每轮推进字数<input id="story-window-size" type="number" min="50" max="20000" step="1" value="840" inputmode="numeric" required placeholder="例如 840 或 1200"></label><label id="story-step-paragraphs-wrap" class="hidden">每轮推进段落数<input id="story-step-paragraphs" type="number" min="1" max="50" step="1" value="1" inputmode="numeric" required placeholder="例如 1 或 2 段"></label><label class="span-two">玩家身份 / 背景<textarea id="player-background" rows="2" maxlength="2000"></textarea></label><label class="span-two">玩家当前情境（可选）<input id="player-situation-seed" maxlength="500" placeholder="例如，张明独自一人拜访陈家"></label>
+              <div class="span-two style-launch"><button id="seed-style-open" type="button" class="secondary-button">文本提示词</button><span id="seed-style-name" class="muted tiny">未挂载</span></div>
+              <label class="span-two">每回合补充提示<textarea id="story-author-prompt-seed" rows="3" maxlength="12000" placeholder="写希望每次扮演都遵守的表达或互动要求；角色资料和原文仍以作品内容为准。"></textarea></label><p class="hint span-two">模型窗口决定每轮送入多少原文。按码点推进时，AI 根据实际情节决定前进多少码点，无需设置步长。</p></div>
+            <section class="card-library seed-roles" aria-labelledby="seed-roles-title">
+              <div class="seed-roles-heading">
+                <h3 id="seed-roles-title">开局角色</h3>
+                <span id="seed-role-count" class="muted tiny" role="status">未选择</span>
+              </div>
+              <div class="seed-role-actions">
+                <button id="open-story-card-picker" class="secondary-button" type="button" aria-haspopup="dialog" aria-controls="story-card-picker-dialog">勾选角色卡</button>
+                <button id="new-character-card" class="secondary-button" type="button" aria-haspopup="dialog" aria-controls="character-card-editor">手动添加角色卡</button>
+                <button id="prestory-open-character-generation" class="quiet-button" type="button">按原文生成角色</button>
+                <button id="prestory-open-candidate-depot" class="quiet-button" type="button">候选仓库</button>
+              </div>
+              <div id="chosen-workspace-roles" aria-label="新故事已选角色"></div>
+              <details class="seed-role-templates"><summary>工作区模板</summary>
               <div class="template-row"><label for="template-select">工作区模板</label><select id="template-select"><option value="">选择模板</option></select><button id="instantiate-template" class="quiet-button" type="button">复制到当前作品</button></div>
               <div class="inline-actions template-actions"><button id="edit-template" class="quiet-button" type="button">编辑模板</button><button id="delete-template" class="quiet-button" type="button">删除模板</button><button id="export-template" class="quiet-button" type="button">导出模板 JSON</button><button id="import-template" class="quiet-button" type="button">导入模板 JSON</button><input id="template-import-file" class="visually-hidden" type="file" accept="application/json,.json"></div>
+              </details>
               <details id="character-generation-panel" class="card-editor"><summary>按原文生成角色候选</summary>
                 <p class="hint">候选先预览，确认后才写入角色库或故事。</p>
                 <div id="generation-target-hint" class="notice hidden" aria-live="polite"></div><button id="generation-target-clear" class="quiet-button compact hidden" type="button">取消指定人物</button>
                 <div class="form-grid generation-setup">
                   <label class="span-two">指定人物或代号<input id="generation-target-names" maxlength="500" placeholder="例如：十一班女生A、十一班女生B"><span class="hint">用逗号或顿号分隔，留空由模型挑选。</span></label>
-                  <label class="span-two">正则条件<textarea id="generation-terms" rows="2" placeholder="每行一个，例如 11班"></textarea></label>
-                  <details class="span-two chapter-pick-field generation-range"><summary id="generation-range-label">章节范围 · 全书</summary><div id="generation-chapters"></div><span id="generation-chapters-hint" class="hint">不选章节时，正则搜索整本书。</span></details>
+                  <div class="span-two generation-book-tools">
+                    <div class="generation-book-heading">
+                      <label for="generation-terms">正则条件</label>
+                      <button id="generation-book-scope" class="quiet-button compact" type="button" aria-expanded="false" aria-controls="generation-scope-books">作品范围 · 当前作品</button>
+                    </div>
+                    <section id="generation-scope-books" class="hidden" aria-label="正则搜索的作品">
+                      <div class="generation-book-heading">
+                        <strong>搜索哪些作品</strong>
+                        <div><button id="generation-all-books" class="quiet-button compact" type="button">全选</button>
+                        <button id="generation-default-book" class="quiet-button compact" type="button">恢复默认</button></div>
+                      </div>
+                      <div id="generation-book-checks"></div>
+                      <span class="hint">不勾选时只搜索当前阅读的作品。选章会勾选对应作品，也可以单独调整正则范围。</span>
+                    </section>
+                    <textarea id="generation-terms" rows="2" placeholder="每行一个，例如 11班"></textarea>
+                    <span class="hint" id="generation-books-hint" aria-live="polite"></span>
+                  </div>
+                  <details class="span-two chapter-pick-field generation-range">
+                    <summary id="generation-range-label">章节范围 · 全书</summary>
+                    <div id="generation-book-bar">
+                      <label>切换作品<select id="generation-chapter-book" aria-label="切换选章作品"></select></label>
+                      <button id="generation-chapter-reset" type="button" class="quiet-button compact">清空各书选章</button>
+                    </div>
+                    <div id="generation-chapters"></div>
+                    <span id="generation-chapters-hint" class="hint">切换作品保留已选章节。填写正则时，在各书选章内搜索，未选章的书搜索全文。</span>
+                  </details>
                   <label>命中前字数<input id="generation-left" type="number" min="0" max="20000" value="500"></label>
                   <label>命中后字数<input id="generation-right" type="number" min="0" max="20000" value="500"></label>
-                  <label>每批原文字数上限<input id="generation-budget" type="number" min="1" max="1000000" value="12000"></label>
-                  <label>AI 连接<select id="generation-connection"><option value="">使用当前连接</option></select></label>
+                  <label>模型上下文上限（Token）<input id="generation-context-window" type="number" min="1" step="1" inputmode="numeric" placeholder="自动适配，可留空" aria-describedby="generation-source-help"></label>
+                  <p id="generation-source-help" class="hint span-two">优先一次发送全部原文。超出上下文时分批提取、合并后再生成。仅在接口另有限制时填写。</p>
+                  <label class="span-two">角色生成模型<select id="generation-connection"><option value="">跟随实时对话</option></select><small class="muted">单独选择后按账号保存。可在设置中添加独立 API，无需设为当前连接。</small></label>
                   <section class="span-two generation-plan" aria-label="生成计划">
                     <div class="form-grid">
                       <label>每轮人数<input id="generation-candidate-limit" type="number" min="1" max="20" value="1"></label>
@@ -189,7 +167,7 @@
                 </div>
                 <details id="generation-ai-params-details" class="advanced-editor"><summary>高级设置 · 模型参数与提示词</summary>
                   <div class="form-grid">
-                    <label>模型标识<input id="generation-model-display" readonly value="deepseek-v4.1-flash"></label>
+                    <label>模型标识<input id="generation-model-display" readonly placeholder="读取连接中"></label>
                     <label>采样温度 (temperature)<input id="generation-temperature" type="number" min="0" max="2" step="0.1" value="0.7"></label>
                     <label>Top P<input id="generation-top-p" type="number" min="0.1" max="1" step="0.05" value="0.95"></label>
                     <label>最大输出 Token (0=不设限)<input id="generation-max-tokens" type="number" min="0" max="16384" step="512" value="0"></label>
@@ -218,7 +196,7 @@
                 </details>
                 <div class="inline-actions"><button id="preview-generation-scope" class="secondary-button" type="button">预览原文范围</button><button id="start-character-generation" class="primary-button" type="button">生成候选</button><span id="generation-status" class="muted tiny" aria-live="polite"></span></div>
               <div id="generation-scope-preview" class="notice hidden" aria-live="polite">
-                <p id="generation-scope-summary-text"></p>
+                <p id="generation-scope-summary-text"></p><div id="generation-book-results"></div>
                 <details id="generation-scope-text-details" class="generation-scope-details"><summary id="generation-scope-details-summary">点击展开查看本范围原文整体内容</summary><div id="generation-scope-text-content" class="generation-scope-fulltext"></div></details>
               </div>
               <div id="generation-candidates" class="generation-candidates" aria-live="polite"></div>
@@ -229,7 +207,7 @@
           </div>
           <div id="story-workspace" class="story-workspace hidden">
             <div id="story-toolstrip" class="story-toolstrip">
-              <div id="roleplay-tool-actions" class="story-tool-actions"><button id="open-story-reader" class="secondary-button" type="button">阅读原文</button><button id="open-story-chapters" class="quiet-button" type="button">章节跳转</button><button id="manage-places" class="secondary-button" type="button" aria-haspopup="dialog" aria-controls="place-memory-dialog" title="地点管理与收藏"><span aria-hidden="true">☆</span> 地点</button><button id="open-character-generation" class="quiet-button" type="button">生成角色</button><button id="open-story-candidate-depot" class="quiet-button" type="button">📦 角色仓库</button></div>
+              <div id="roleplay-tool-actions" class="story-tool-actions"><button id="open-story-roster" class="quiet-button hidden" type="button" aria-controls="right-panel" aria-expanded="false">角色名册</button><button id="open-story-chapters" class="quiet-button" type="button">章节跳转</button><button id="manage-places" class="secondary-button" type="button" aria-haspopup="dialog" aria-controls="place-memory-dialog" title="地点管理与收藏"><span aria-hidden="true">☆</span> 地点</button><button id="open-character-generation" class="quiet-button" type="button">生成角色</button><button id="open-story-candidate-depot" class="quiet-button" type="button">📦 角色仓库</button></div>
               <div id="assistant-tool-actions" class="story-tool-actions hidden"><button id="assistant-reader-open" class="secondary-button" type="button">阅读原文</button><button id="assistant-chapters-open" class="quiet-button" type="button">章节目录</button></div>
             </div>
             <div class="story-meta"><span id="story-chapter"></span><span id="story-branch"></span><span id="story-revision"></span><span id="story-cursor"></span><span id="story-scene"></span></div>
@@ -242,18 +220,22 @@
             </section>
             </div>
             <div id="story-roleplay-panel" class="story-mode-panel story-roleplay-panel">
-            <div id="story-location-bar"></div>
-            <div class="source-grounding-meta" aria-label="本轮原文上下文"><p id="active-source-meta" class="muted tiny"></p><button id="open-active-source" class="quiet-button compact" type="button">本轮原文</button></div>
+            <div class="story-scene-context">
+              <div id="story-location-bar"></div>
+              <div class="source-grounding-meta" aria-label="本轮原文上下文"><p id="active-source-meta" class="muted tiny"></p><button id="open-active-source" class="quiet-button compact" type="button">本轮原文</button><button id="story-checkpoints-open" class="quiet-button compact" type="button" aria-haspopup="dialog">存档点</button></div>
+            </div>
             <div id="story-message-list" class="story-message-list" aria-live="polite"></div>
             <div id="story-error" class="notice error hidden"></div>
             <div id="story-controls" class="story-controls">
-              <div class="story-action-row"><label for="story-action">你的行动</label><button type="button" id="story-source-hint" class="quiet-button compact" data-source-hint aria-pressed="false">原文提点</button><label class="advance-policy">原文推进<select id="story-advance-policy"><option value="auto" selected>按情节自动判定</option><option value="advance">本轮强制推进</option><option value="stay">本轮停留</option></select></label></div>
+              <div class="story-action-row"><label for="story-action">你的行动</label><button type="button" id="story-source-hint" class="quiet-button compact" data-source-hint aria-pressed="false">原文提点</button><label class="advance-policy">原文推进<select id="story-advance-policy"><option value="auto" selected>按步长推进</option><option value="codepoints" title="由 AI 判定这一轮推进多少码点">AI 按码点推进</option><option value="advance">本轮强制推进</option><option value="stay">本轮停留</option></select></label><select id="story-thinking-effort" class="story-thinking-effort" aria-label="思考强度" title="思考强度 · 仅当前存档，下一轮生效。实际支持取决于接口。"><option value="none">思考·关闭</option><option value="low">思考·低</option><option value="high">思考·高</option><option value="max">思考·最高</option><option value="auto" selected>思考·默认</option></select></div>
               <div id="player-state-line" class="player-state-line"></div><span id="character-runtime-status" class="muted tiny" role="status"></span><div id="scene-cast" class="scene-cast" role="group" aria-label="同场角色"></div><textarea id="story-action" rows="2" maxlength="10000" placeholder="描述玩家的行动…"></textarea>
               <div class="story-submit-row">
                 <span class="composer-actions">
-                  <button id="story-turn-resay" class="quiet-button compact" type="button" title="撤回上一轮，并将原话填入输入框重新编辑">撤回重编</button>
+                  <button id="story-turn-resay" class="quiet-button compact" type="button" title="撤回上一轮及之后的存档修改，把原话填回输入框">撤回重编</button>
                   <button id="story-turn-regenerate" class="quiet-button compact" type="button" title="用上一句原话再生成一次，替换刚才那一轮">重新生成</button>
+                  <button id="story-turn-whole" class="quiet-button compact hidden" type="button" title="一起撤回上一轮剧情和之后的存档修改">撤回整轮</button>
                   <button id="story-turn-undo" class="quiet-button compact" type="button" title="撤回上一轮，时间、地点和角色状态一起恢复">撤回上一轮</button>
+                  <button id="story-turn-redo" class="quiet-button compact hidden" type="button" title="恢复刚撤回的修改或回合，无需重新生成。提交新剧情或修改存档前可用。">取消撤回</button>
                 </span>
                 <span id="story-draft-status" class="muted tiny hidden"></span>
                 <button id="send-story-action" class="primary-button">提交行动</button>
@@ -262,10 +244,14 @@
             <div id="chapter-end-panel" class="notice hidden"><span>本章原文已读完。</span><button id="next-story-chapter" class="secondary-button">承接进入下一章</button></div>
             <details id="story-prefetch-panel" class="story-navigation"><summary>原文预读</summary><p class="hint">扮演时从当前窗口末尾向后读取最多 2,000 字，仅供作者规划。缓存不会推进剧情或调用模型。</p><div class="inline-form"><label>本地缓存窗口数<input id="story-prefetch-depth" type="number" min="0" max="8" value="2"></label><button id="story-prefetch-start" class="secondary-button" type="button">准备原文窗口</button><button id="story-prefetch-cancel" class="quiet-button hidden" type="button">停止预读</button><span id="story-prefetch-status" class="muted tiny" aria-live="polite">预读不会推进故事世界。</span></div><div id="story-prefetch-results" class="prefetch-results" aria-live="polite"></div></details>
             <details id="story-jump-panel" class="story-navigation"><summary>故事跳转</summary><div class="inline-form"><label>跳转章节<select id="jump-chapter-index"></select></label><button id="jump-chapter-button" class="secondary-button">直接跳转并保留当前状态</button></div></details>
-          <details id="story-checkpoint-panel" class="story-navigation"><summary>检查点与恢复（存档管理）</summary><div class="inline-form"><label>手动保存点<select id="checkpoint-select"><option value="">选择检查点</option></select></label><button id="checkpoint-create" class="secondary-button" type="button">保存新检查点</button><button id="checkpoint-rename" class="quiet-button" type="button">重命名</button><button id="checkpoint-restore" class="quiet-button" type="button">恢复所选</button><button id="checkpoint-delete" class="quiet-button" type="button">删除</button></div><p class="muted tiny">列表只显示明确保存的时点；来源未记录的旧时点不会自动作为可恢复保存点。</p></details>
+          <button id="story-checkpoint-panel" type="button" class="secondary-button" aria-haspopup="dialog">存档点 · 保存与恢复</button>
             <details id="story-management-panel" class="story-navigation"><summary>故事设置、玩家与世界状态</summary>
+              <section class="quick-state-editor story-style-entry"><h3>文本提示词</h3>
+                <div class="style-launch"><button type="button" id="story-style-open" class="secondary-button">选择或编写</button><span id="story-style-name" class="muted tiny">未挂载</span></div>
+                <p class="hint">只影响本档扮演的叙述和对白。可挂载库中的文风，也可为本档单写。</p>
+              </section>
               <section class="quick-state-editor"><h3>当前场景</h3><p><strong id="roleplay-scene-title">当前场景</strong></p><p id="roleplay-scene-goal" class="muted tiny"></p><p id="roleplay-scene-tension" class="muted tiny"></p><p id="roleplay-scene-history" class="muted tiny"></p></section>
-              <section class="quick-state-editor"><h3>当前故事局部提示词</h3><p class="hint">保存在当前故事中，追加到全局提示词之后。后续扮演、角色生成与动态补全均携带；清空后只使用系统设置。</p><label class="span-two">局部提示词<textarea id="roleplay-author-prompt" rows="6" maxlength="12000" placeholder="例如：对白自然简洁；不要替玩家决定行动。"></textarea></label><button id="save-author-prompt" class="secondary-button" type="button">保存局部提示词</button><button id="clear-author-prompt" class="quiet-button" type="button">清空局部提示词</button><button id="open-system-prompts" class="quiet-button" type="button">编辑系统默认提示词</button></section>
+              <section class="quick-state-editor"><h3>当前故事局部提示词</h3><p class="hint">保存在当前故事中，追加到全局提示词之后。后续扮演、角色生成与动态补全均携带；清空后不再追加这段局部提示。</p><label class="span-two">局部提示词<textarea id="roleplay-author-prompt" rows="6" maxlength="12000" placeholder="例如：对白自然简洁；不要替玩家决定行动。"></textarea></label><button id="save-author-prompt" class="secondary-button" type="button">保存局部提示词</button><button id="clear-author-prompt" class="quiet-button" type="button">清空局部提示词</button><button id="open-system-prompts" class="quiet-button" type="button">编辑系统默认提示词</button></section>
               <section class="quick-state-editor"><h3>当前故事助手补充提示词</h3><p class="hint">只影响此故事档案助手；与全局助手模板分开保存，并按助手任务读取的故事修订冻结。</p><label class="span-two">助手补充提示词<textarea id="story-assistant-local-prompt" rows="5" maxlength="12000" placeholder="例如：修改前先检查引用关系；创建规则卡时解释状态字段。"></textarea></label><button id="save-story-assistant-prompt" class="secondary-button" type="button">保存助手提示词</button><button id="reload-story-assistant-prompt" class="quiet-button hidden" type="button">同步最新故事修订并重试保存</button><button id="clear-story-assistant-prompt" class="quiet-button" type="button">清空助手提示词</button><button id="export-story-assistant-prompt" class="quiet-button" type="button">导出局部提示词</button><button id="import-story-assistant-prompt" class="quiet-button" type="button">导入局部提示词</button><input id="story-assistant-prompt-file" class="visually-hidden" type="file" accept="application/json,.json"><label class="span-two">预览消息<input id="story-assistant-preview-input" maxlength="20000" value="请查看当前故事状态。"></label><button id="preview-story-assistant-request" class="quiet-button" type="button">预览实际请求</button><details id="story-assistant-request-preview"><summary>实际请求预览（默认折叠）</summary><p class="hint">包含当前故事快照、检索证据与提示词正文；不含连接密钥，也不会调用模型。</p><pre id="story-assistant-request-preview-json" class="world-state-view"></pre></details></section>
               <section class="quick-state-editor"><h3>扮演策略</h3><div class="form-grid">
                 <label>原文贴合<select id="strategy-fidelity"><option value="strict">严格：只写资料和行动支持的事实</option><option value="balanced">平衡：允许少量中性补全</option><option value="branching">分支：允许玩家行动改变局面</option></select></label>
@@ -274,23 +260,26 @@
                 <label>细节程度<select id="strategy-detail"><option value="concise">简洁</option><option value="standard">标准</option><option value="detailed">细致</option></select></label>
                 <label class="span-two">写作风格补充<textarea id="strategy-style" rows="2" maxlength="1600" placeholder="例如：重视克制的对话和环境细节"></textarea></label>
               </div><button id="save-roleplay-strategy" class="secondary-button" type="button">保存扮演策略</button></section>
-              <section class="quick-state-editor"><h3>原文推进步长</h3>
-                <p class="hint">控制每回合推进时原文窗口移动的规则。可选择按字数步长（在标点与段落边界自适应吸附），或按段落步长（严格每次走指定段落数）。</p>
+              <section class="quick-state-editor"><h3>原文窗口与推进</h3>
+                <p class="hint">模型窗口决定每轮送入多少原文。按码点推进时由 AI 决定前进量，按步长推进时可调整单位和步长。</p>
                 <div class="form-grid">
-                  <label>推进划分方式
+                  <label>模型原文窗口（码点）
+                    <input id="story-setting-model-window" type="number" min="50" max="20000" step="1" value="2000" required>
+                  </label>
+                  <label id="story-setting-step-mode-wrap">推进单位
                     <select id="story-setting-step-mode">
                       <option value="chars">按字数步长</option>
                       <option value="paragraphs">按段落步长</option>
                     </select>
                   </label>
                   <label id="story-setting-step-chars-wrap">推进字数步长
-                    <input id="story-setting-advance-chars" type="number" min="50" max="10000" step="50" value="840" placeholder="例如 840 或 1200">
+                    <input id="story-setting-advance-chars" type="number" min="50" max="20000" step="1" value="840" placeholder="例如 840 或 1200">
                   </label>
                   <label id="story-setting-step-paragraphs-wrap" class="hidden">推进段落步长
-                    <input id="story-setting-advance-paragraphs" type="number" min="1" max="20" step="1" value="1" placeholder="例如 1 或 2 段">
+                    <input id="story-setting-advance-paragraphs" type="number" min="1" max="50" step="1" value="1" placeholder="例如 1 或 2 段">
                   </label>
                 </div>
-                <button id="save-story-step-settings" class="secondary-button" type="button">保存步长设置</button>
+                <button id="save-story-step-settings" class="secondary-button" type="button">保存原文设置</button>
               </section>
               <section id="story-memory-management" class="quick-state-editor"><h3>记忆压缩</h3>
                 <p class="hint">世界与每个角色分别计数。当前记忆达到触发字数，就在后台压到目标字数以内。新记忆接在压缩结果后继续计数。</p>
@@ -336,7 +325,7 @@
                   </div>
                 </div>
               </section>
-              <section class="quick-state-editor"><h3>临时 NPC</h3><p class="hint">只填姓名即可。临场人物离开场景或经过 5 回合后移除，固定后会留在本存档的角色名册里。</p>
+              <section class="quick-state-editor"><h3>临时 NPC</h3><p class="hint">只填姓名即可。离场后连续 5 回合没有互动才清退，可固定到名册。</p>
                 <div class="form-grid"><label>姓名<input id="npc-name" maxlength="120"></label><label>身份<input id="npc-role" maxlength="160" placeholder="选填，如掌柜、邻居"></label><label class="span-two">简要设定<input id="npc-description" maxlength="1200"></label></div>
                 <button id="create-temporary-npc" class="secondary-button" type="button">加入临时 NPC</button><div id="temporary-npc-list" class="character-state-list"></div>
               </section>
@@ -344,7 +333,7 @@
                 <div id="story-decision-card-list" class="character-state-list"></div>
                 <div class="form-grid"><label>规则名称<input id="decision-card-name" maxlength="100"></label><label class="span-two">生效指令<textarea id="decision-card-instructions" rows="4" maxlength="12000"></textarea></label><label class="span-two">状态 JSON<textarea id="decision-card-state" rows="4" spellcheck="false">{}</textarea></label></div>
                 <button id="create-decision-card" class="secondary-button" type="button">创建规则卡</button>
-                <div class="inline-form"><label for="decision-template-select">规则卡模板</label><select id="decision-template-select"><option value="">选择规则卡模板</option></select><button id="instantiate-decision-template" class="quiet-button" type="button">复制到当前存档</button><button id="edit-decision-template" class="quiet-button" type="button">编辑模板</button><button id="delete-decision-template" class="quiet-button" type="button">删除模板</button><button id="export-decision-template" class="quiet-button" type="button">导出模板</button><button id="import-decision-template" class="quiet-button" type="button">导入模板</button><input id="decision-template-import-file" class="visually-hidden" type="file" accept="application/json,.json"></div>
+                <div class="inline-form"><label for="decision-template-select">规则卡模板</label><select id="decision-template-select"><option value="">选择规则卡模板</option></select><button id="instantiate-decision-template" class="quiet-button" type="button">复制到当前存档</button><button id="edit-decision-template" class="quiet-button" type="button">编辑模板</button><button id="revise-decision-template" class="quiet-button" type="button">修改式生成</button><button id="delete-decision-template" class="quiet-button" type="button">删除模板</button><button id="export-decision-template" class="quiet-button" type="button">导出模板</button><button id="import-decision-template" class="quiet-button" type="button">导入模板</button><input id="decision-template-import-file" class="visually-hidden" type="file" accept="application/json,.json"></div>
               </section>
               <details class="advanced-editor"><summary>作者资料分区（JSON）</summary><p class="hint">可编辑世界背景、时间与日历、未绑定玩家文字资料、世界书、技能、规则卡、事件、纪事、世界记忆、日程和消息。保存前会显示完整前后差异；超过预览上限时须分批提交。通过预览后以一条带幂等回执的故事修订提交；事件依赖和日程角色/地点引用会校验。消息只能修正文案并保留角色与 turn_id；只有作者开场消息能删除。地点请使用下方专用编辑流程。客观定时事件可写入 events：{"id":"event-id","status":"available","trigger":{"kind":"objective_time","at_elapsed_minutes":120}}。elapsed_minutes 从故事开始累计分钟；前置条件满足且时间到达后才会触发。</p><label>作者资料与状态 JSON<textarea id="story-rules-json" rows="12" spellcheck="false" placeholder='{"background":"","prompt":"","playerProfile":{"name":"","role":"","background":"","behavior":"","pose":{}},"worldbook":[],"skills":[],"decisionCards":[],"events":[],"records":[],"memories":[],"schedules":[],"messages":[],"eventJumpState":{},"eventStoryState":{},"memoryConfig":{}}'></textarea></label><button id="save-story-rules" class="secondary-button" type="button">预览并保存作者资料</button><div id="authoring-receipts" class="authoring-receipts" aria-live="polite"></div></details>
               <button id="open-places" type="button" class="secondary">地点记忆与收藏</button>
@@ -429,6 +418,7 @@
               <div class="span-two form-actions"><button class="primary-button" type="submit">保存连接</button><button id="connection-cancel" class="quiet-button" type="button">清空表单</button></div>
             </form>
           </section>
+          <section class="card settings-card" id="style-library-card"><h2>文本提示词库</h2><p class="hint">保存多套文风。在新建存档或故事设置中选择后生效，不影响角色生成。</p><button type="button" id="style-library-open" class="secondary-button">管理文本提示词</button></section>
           <section id="prompt-settings-card" class="card settings-card"><p class="hint">基础提示词模式：全局默认内容完整开放，可直接编辑或恢复默认。当前故事的局部提示词在故事右栏设置中独立保存。程序会继续附加回合规则、当前资料与 JSON 输出协议。</p><div id="system-prompt-editor"></div></section>
           <section class="card settings-card"><h2>外观和上下文</h2><div class="form-grid"><label>主题<select id="theme-select"><option value="light">浅色</option><option value="dark">深色</option><option value="system">跟随系统</option></select></label><label>字体大小<select id="font-size-select"><option value="16">标准</option><option value="18">大</option><option value="20">更大</option></select></label><label>上下文预算<input id="context-budget" type="number" min="2000" max="100000" step="1000" value="24000"></label><label>最近历史轮数<input id="history-turns" type="number" min="0" max="30" value="5"></label></div><button id="save-preferences" class="secondary-button">保存设置</button></section>
           <section class="card settings-card"><h2>用量</h2><p class="muted tiny">显示最近 1000 次推理汇总和最近 200 次模型请求。token 缺失时会标注估算或未结算；缓存命中只按服务商明确返回的数据计算。</p><pre id="usage-summary" class="world-state-view">尚无记录</pre><div id="usage-record-list" class="usage-record-list"></div><button id="refresh-usage" class="secondary-button">刷新</button></section>
@@ -437,10 +427,21 @@
       </main>
 
       <aside id="right-panel" class="right-panel">
-        <div class="right-panel-header"><div><p id="right-panel-eyebrow" class="eyebrow">STORY ROSTER</p><h2 id="right-panel-title">角色面板</h2></div><button id="transfer-open" class="secondary-button compact hidden" type="button" aria-haspopup="dialog">引渡角色</button><button id="close-right-panel" class="icon-button mobile-only" aria-label="关闭">×</button></div>
-        <div class="right-panel-tabs" aria-label="右侧工作区"></div>
-        <div id="right-panel-content" class="right-panel-content"><p class="muted">选择作品后显示章节目录。</p></div>
-        <div id="right-panel-component-bin" class="hidden" aria-hidden="true"></div>
+        <div id="mobile-character-scene" class="mobile-character-scene" aria-label="故事时间与当前位置" hidden>
+          <strong id="mobile-character-time"></strong>
+          <button id="mobile-character-place" class="quiet-button compact" type="button" aria-haspopup="dialog"></button>
+          <button id="mobile-context-menu-button" class="icon-button" type="button" aria-label="故事工具" aria-controls="mobile-context-actions" aria-expanded="false">☰</button>
+          <button id="close-mobile-character" class="quiet-button compact" type="button" aria-label="收起浮窗">收起</button>
+        </div>
+        <div class="right-panel-body">
+          <div class="right-panel-header"><div><p id="right-panel-eyebrow" class="eyebrow">STORY ROSTER</p><h2 id="right-panel-title">角色面板</h2></div><button id="transfer-open" class="secondary-button compact hidden" type="button" aria-haspopup="dialog">引渡角色</button><button id="close-right-panel" class="icon-button mobile-only" aria-label="关闭">×</button></div>
+          <nav id="right-panel-tabs" class="right-panel-tabs" aria-label="故事工具"></nav>
+          <div class="right-panel-view">
+            <div id="mobile-context-actions" class="mobile-context-actions hidden" aria-label="更多故事工具"></div>
+            <div id="right-panel-content" class="right-panel-content"><p class="muted">选择作品后显示章节目录。</p></div>
+          </div>
+          <div id="right-panel-component-bin" class="hidden" aria-hidden="true"></div>
+        </div>
       </aside>
     </div>
     <div id="toast" class="toast hidden" role="status"></div>
@@ -465,10 +466,159 @@
     <div id="library-panel-stories" class="library-picker-panel hidden"><div class="section-heading"><div><h3>故事存档</h3><p class="muted tiny">角色扮演进度与修订</p></div><div class="toolbar-actions"><button id="story-trash-toggle" class="secondary-button" type="button" aria-expanded="false">回收站</button><button id="new-story" class="primary-button" type="button">＋ 新建故事</button></div></div><div id="story-list" class="picker-card-grid"></div><div id="story-trash-list" class="picker-card-grid hidden" aria-label="已删除的故事存档"></div></div>
     <div id="library-panel-conversations" class="library-picker-panel hidden"><div class="section-heading"><div><h3>阅读问答</h3><p class="muted tiny">原文检索与独立对话</p></div><button id="new-conversation" class="secondary-button" type="button">＋ 新建对话</button></div><div id="conversation-list" class="picker-card-grid"></div></div>
   </dialog>
+  <dialog id="story-checkpoints-dialog" class="picker-dialog checkpoints-dialog" aria-labelledby="checkpoints-title">
+    <div class="picker-dialog-header">
+      <div><h2 id="checkpoints-title">存档点</h2><p id="checkpoint-current" class="muted tiny"></p></div>
+      <button type="button" class="icon-button" data-close-dialog="story-checkpoints-dialog" aria-label="关闭存档点" autofocus>×</button>
+    </div>
+    <div class="checkpoints-body">
+      <form id="checkpoint-form">
+        <label for="checkpoint-name">保存当前进度</label>
+        <div class="checkpoint-entry">
+          <input id="checkpoint-name" type="text" maxlength="120" autocomplete="off" placeholder="留空自动命名" aria-label="存档点名称，留空自动命名">
+          <button id="checkpoint-create" class="primary-button" type="submit">保存</button>
+        </div>
+      </form>
+      <div class="checkpoints-library-header">
+        <h3>已保存 <span class="status-pill" id="checkpoint-count">0</span></h3>
+        <button class="quiet-button compact" type="button" id="checkpoint-refresh">刷新</button>
+      </div>
+      <p id="checkpoint-feedback" role="status" aria-live="polite"></p>
+      <ol id="checkpoint-list" aria-label="本故事的手动存档点"></ol>
+    </div>
+  </dialog>
+  <dialog id="story-card-picker-dialog" class="picker-dialog seed-card-dialog" aria-labelledby="story-card-picker-title">
+    <div class="picker-dialog-header">
+      <h2 id="story-card-picker-title">勾选角色卡</h2>
+      <button class="icon-button" type="button" aria-label="关闭角色选择" data-close-dialog="story-card-picker-dialog">×</button>
+    </div>
+    <div class="seed-card-filter">
+      <input id="story-card-search" type="search" autocomplete="off" placeholder="搜索姓名或身份" aria-label="搜索作品角色卡">
+      <button id="refresh-cards" class="quiet-button" type="button">刷新</button>
+    </div>
+    <div class="seed-card-scroll">
+      <p class="hint">勾选后即加入开局名单。其他作品的角色可从候选仓库选入。</p>
+      <p id="story-card-no-match" class="muted hidden">没有符合条件的角色卡。</p>
+      <div id="story-card-library" class="character-state-list"><p class="muted tiny">先选择作品。</p></div>
+    </div>
+    <div class="seed-card-footer">
+      <p id="story-card-notice" class="tiny" role="status"></p>
+      <span id="story-card-selected-count" class="muted tiny" aria-live="polite"></span>
+      <button id="save-card-template" class="quiet-button compact" type="button">保存所选卡为模板</button>
+      <button id="story-card-done" class="primary-button" type="button" data-close-dialog="story-card-picker-dialog">完成</button>
+    </div>
+  </dialog>
+  <dialog id="character-card-editor" class="picker-dialog seed-card-dialog" aria-labelledby="card-editor-title">
+    <div class="picker-dialog-header">
+      <h2 id="card-editor-title">手动添加角色卡</h2>
+      <button class="icon-button" type="button" aria-label="关闭角色卡编辑" data-close-dialog="character-card-editor">×</button>
+    </div>
+    <div class="seed-card-scroll">
+      <p class="hint">固定资料记录长期身份与背景；当前状态、关系、服装和记忆属于剧情变量。编辑旧卡时会保留未展示扩展字段；原文生成资料仍须审核。</p>
+      <section class="card-form-section">
+        <h3>固定资料</h3>
+        <div class="form-grid">
+          <label>角色名称<input id="card-name" autocomplete="off"></label><label>稳定编号<input id="card-id" maxlength="120" autocomplete="off"></label>
+          <label>身份 / 角色<input id="card-role"></label><label>性别<input id="card-gender"></label>
+          <label>年龄<input id="card-age"></label><label>MBTI<input id="card-mbti"></label>
+          <label>性格关键词<input id="card-personality" placeholder="用逗号或顿号分隔"></label><label>身份关键词<textarea id="card-identity" rows="1"></textarea></label>
+          <label>动态社会身份<input id="card-social-identity" maxlength="400"></label><label>发色<input id="card-hair-color"></label>
+          <label class="span-two">简介（身份与他人印象）<textarea id="card-description" rows="2"></textarea></label>
+          <label class="span-two">背景与来历<textarea id="card-background" rows="3"></textarea></label>
+          <label class="span-two">外貌<textarea id="card-appearance" rows="2" placeholder="脸型、五官和颜值印象"></textarea></label>
+          <label class="span-two">身材<textarea id="card-body" rows="2"></textarea></label>
+        </div>
+      </section>
+      <section class="card-form-section">
+        <h3>动态状态</h3>
+        <div class="form-grid">
+          <label>当前行为<textarea id="card-behavior" rows="2" maxlength="2000"></textarea></label><label>表情描述<textarea id="card-expression" rows="2" maxlength="1000"></textarea></label>
+          <label>上半身动作<input id="card-pose-upper" maxlength="600"></label><label>下半身动作<input id="card-pose-lower" maxlength="600"></label>
+          <label class="span-two">手持物<input id="card-holding-item" maxlength="1000"></label>
+          <label class="span-two">心理 / 短时情绪<textarea id="card-psychology" rows="2" maxlength="2000"></textarea></label>
+        </div>
+      </section>
+      <section class="card-form-section">
+        <h3>可变 · 关系与外观</h3>
+        <div class="form-grid">
+          <label>当前发型<input id="card-hair-style" maxlength="400"></label>
+          <label class="span-two">对玩家的当前态度<textarea id="card-attitude" rows="2" maxlength="2000"></textarea></label>
+          <label>好感度<input id="card-affection" type="number" min="-100" max="100" step="1"></label><label>信任度<input id="card-trust" type="number" min="0" max="100" step="1"></label><label>熟悉度<input id="card-familiarity" type="number" min="0" max="100" step="1"></label>
+          <label>服从<input id="card-obedience" type="number" min="-100" max="100" step="1"></label>
+        </div>
+      </section>
+      <section class="card-form-section">
+        <h3>可变 · 八层服装</h3>
+        <div id="card-clothing-legacy-note" class="span-two character-legacy-clothing hidden" role="status"></div>
+        <label class="span-two character-clothing-confirm hidden" id="card-clothing-confirm-wrap"><input id="card-clothing-confirm-conversion" type="checkbox"> 我确认把旧版衣着原文保存在修订记录，并将新状态按八层保存</label>
+        <div class="form-grid clothing-layer-grid">
+          <label>内衣<input id="card-clothing-underwear" maxlength="400"></label><label>内裤<input id="card-clothing-underpants" maxlength="400"></label>
+          <label>上装<input id="card-clothing-top" maxlength="400"></label><label>下装<input id="card-clothing-bottom" maxlength="400"></label>
+          <label>外套<input id="card-clothing-outerwear" maxlength="400"></label><label>袜子<input id="card-clothing-socks" maxlength="400"></label>
+          <label>鞋<input id="card-clothing-shoes" maxlength="400"></label><label>其他<input id="card-clothing-other" maxlength="400"></label>
+        </div>
+      </section>
+      <section class="card-form-section">
+        <h3>角色记忆</h3><p class="muted tiny">往事与秘密单独记录。可逐行修订、添加，或将数条合为一条。</p>
+        <label>私密记忆（开局即知，每行一条）<textarea id="card-memories" rows="4"></textarea></label><div id="card-possibilities" class="possibility-editor"></div>
+      </section>
+      <section class="card-form-section">
+        <h3>亲密记录</h3>
+        <div id="card-intimacy-editor"></div><label hidden>亲密记录 JSON<textarea id="card-intimacy-json" rows="3" spellcheck="false"></textarea></label>
+      </section>
+      <section class="card-form-section">
+        <h3>补充资料</h3>
+        <div class="form-grid">
+          <label class="span-two">特殊状态 JSON<textarea id="card-effects-json" rows="3" spellcheck="false"></textarea></label>
+          <label class="span-two">其他补充 JSON<textarea id="card-extra-json" rows="3" spellcheck="false"></textarea></label>
+        </div>
+      </section>
+      <details class="advanced-editor"><summary>高级：完整角色卡 JSON</summary><p class="hint">保留未识别扩展字段、字段证据和兼容信息。直接修改 JSON 后保存即可；表单不会覆盖未展示字段。</p><label>完整角色卡<textarea id="character-json-editor" rows="12" spellcheck="false" placeholder='{"id":"character-id","fixed":{"name":"角色名","gender":"未知"},"temporary":{},"variable":{},"extra":{}}'></textarea></label></details>
+    </div>
+    <div class="seed-card-footer">
+      <p id="card-editor-notice" class="tiny" role="status"></p>
+      <button id="sync-character-card-form" class="quiet-button compact" type="button">同步表单到卡片数据</button>
+      <button id="save-character-card" class="primary-button" type="button">保存角色卡</button>
+    </div>
+  </dialog>
+  <dialog id="story-style-dialog" class="picker-dialog story-style-dialog" aria-labelledby="story-style-title">
+    <div class="picker-dialog-header">
+      <div><h2 id="story-style-title">文本提示词</h2><p id="style-current" class="muted tiny"></p></div>
+      <button id="style-close" class="icon-button" type="button" aria-label="关闭文本提示词">×</button>
+    </div>
+    <div class="style-body">
+      <div class="style-choice">
+        <label>选择提示词<select id="style-select"></select></label>
+        <button type="button" class="secondary-button" id="style-edit" aria-controls="style-editor" aria-expanded="false">编辑</button>
+      </div>
+      <div class="inline-actions style-actions">
+        <button type="button" class="secondary-button" id="style-new">新建</button>
+        <button type="button" class="secondary-button" id="style-custom">本档单写</button>
+      </div>
+      <div id="style-editor" class="hidden">
+      <label id="style-name-label">名称<input id="style-name" maxlength="60" placeholder="给这份文风起个名字"></label>
+      <label><span class="style-text-label">正文<span id="style-count" class="muted tiny"></span></span>
+        <textarea id="style-text" rows="8" maxlength="12000" placeholder="描述希望采用的叙述视角、语气和细节。"></textarea>
+      </label>
+      <p id="style-help" class="hint"></p>
+      <div class="inline-actions style-library-actions">
+        <button type="button" id="style-save" class="secondary-button">保存到库</button>
+        <button type="button" id="style-copy" class="quiet-button">复制到本档</button>
+        <button type="button" id="style-delete" class="quiet-button">删除</button>
+      </div>
+      </div>
+      <p role="status" id="style-notice" class="tiny"></p>
+      <button type="button" id="style-reload" class="secondary-button hidden">重新载入提示词库</button>
+    </div>
+    <div class="style-footer inline-actions">
+      <button type="button" class="quiet-button" id="style-detach">取消挂载</button>
+      <button type="button" class="primary-button" id="style-apply">挂载到本档</button>
+    </div>
+  </dialog>
   <dialog id="story-chapter-dialog" class="picker-dialog chapter-picker-dialog" aria-labelledby="story-chapter-dialog-title">
     <div class="picker-dialog-header"><div><p class="eyebrow">CHAPTER DIRECTORY</p><h2 id="story-chapter-dialog-title">选择章节</h2></div><button class="icon-button" type="button" data-close-dialog="story-chapter-dialog" aria-label="关闭">×</button></div>
     <label class="chapter-picker-search">查找章节<input id="chapter-picker-search" type="search" placeholder="章节名或序号"></label>
-    <div class="chapter-picker-layout"><div id="story-chapter-picker-list" class="story-chapter-picker-list"></div><section id="story-chapter-picker-detail" class="story-chapter-picker-detail"><p class="muted">选择章节阅读、跳转或生成角色。</p></section></div>
+    <div class="chapter-picker-layout"><div id="story-chapter-picker-list" class="story-chapter-picker-list"></div><section id="story-chapter-picker-detail" class="story-chapter-picker-detail"><p class="muted">选择要跳转或生成角色的章节。</p></section></div>
   </dialog>
   <dialog id="story-bookmarks-dialog" class="picker-dialog story-bookmarks-dialog" aria-labelledby="story-bookmarks-dialog-title">
     <div class="picker-dialog-header"><div><p class="eyebrow">BOOKMARKS</p><h2 id="story-bookmarks-dialog-title">书签</h2></div><button class="icon-button" type="button" data-close-dialog="story-bookmarks-dialog" aria-label="关闭">×</button></div>
@@ -483,6 +633,7 @@
       <header class="character-dialog-header"><div><p class="eyebrow">STORY CHARACTER CARD</p><h2 id="character-card-dialog-title">编辑角色卡</h2></div><button id="character-card-close" class="icon-button" type="button" aria-label="关闭编辑器">×</button></header>
       <p class="character-dialog-note">保存会生成当前故事的新修订；只修改故事内这份角色卡，不会回写作品卡或其他故事。当前版本不包含图片、头像或立绘；服装作为可变文字状态记录。</p>
       <p id="character-card-time-note" class="character-dialog-note" role="status"></p>
+      <div class="inline-actions" id="character-ai-actions"></div>
       <div class="character-dialog-scroll">
         <section id="character-inference-panel" class="character-form-section character-inference-panel hidden" aria-live="polite">
           <h3>推定字段预览</h3>
@@ -497,7 +648,6 @@
           
           <label class="span-two">简介（身份与他人印象）<textarea id="character-card-description" rows="3"></textarea></label>
           <label class="span-two">背景与来历<textarea id="character-card-background" rows="4"></textarea></label>
-          <label class="span-two">初次出场 / 开场白<textarea id="character-card-first-message" rows="3"></textarea></label>
           <label>MBTI<input id="character-card-mbti"></label><label>发色<input id="character-card-hair-color" ></label>
           <label class="span-two">外貌<textarea id="character-card-appearance" rows="3"></textarea></label>
           <label class="span-two">身材<textarea id="character-card-body" rows="2"></textarea></label>
@@ -515,6 +665,7 @@
         <section class="character-form-section"><h3>可变 · 关系与外观</h3><p class="muted tiny">关系与角色态度随剧情变化；涉及发型和社会身份时记录当前值。</p><div class="form-grid">
           <label>动态社会身份<input id="character-card-social-identity" maxlength="400"></label><label>当前态度<input id="character-card-attitude" maxlength="1200"></label><label>当前发型<input id="character-card-hair-style" maxlength="400"></label>
           <label>好感度<input id="character-card-affection" type="number" min="-100" max="100" step="1"></label><label>信任度<input id="character-card-trust" type="number" min="0" max="100" step="1"></label><label>熟悉度<input id="character-card-familiarity" type="number" min="0" max="100" step="1"></label>
+          <label>服从<input id="character-card-obedience" type="number" min="-100" max="100" step="1"></label>
         </div></section>
         <section class="character-form-section"><h3>可变 · 八层服装</h3><p class="muted tiny">服装各层独立记录；空值表示没有记录该层。</p><div class="form-grid clothing-layer-grid">
           <div id="character-card-legacy-clothing-note" class="span-two character-legacy-clothing hidden" role="status"></div>

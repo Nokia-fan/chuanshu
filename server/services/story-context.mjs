@@ -1,7 +1,10 @@
+import { describeExpression } from '../../shared/domain/character-profile-contract.mjs';
+import { intimacyForPlay } from '../../shared/domain/intimacy-turn-state.mjs';
 import { placeContext } from './place-memory.mjs';
 import { possibilityContext } from './character-details.mjs';
 import { projectMemoryCompression } from './story-memory-compression.mjs';
-import { inspectCharacterClothing } from '../../shared/domain/character-state-schema.mjs';
+import { inspectCharacterClothing, playerLockedFields } from '../../shared/domain/character-state-schema.mjs';
+import { isIncapacitated } from '../../shared/domain/world-runtime.mjs';
 
 const clone = (value) => structuredClone(value);
 const text = (value, limit = 1800) => String(value ?? '').slice(0, limit);
@@ -49,13 +52,57 @@ function triggerMatch(entry, signals) {
   return triggers.some((trigger) => signals.includes(trigger.toLocaleLowerCase()));
 }
 
+// Keep expired entries in the save and its observations for history and undo.
+// A closed possibility, a lock or can_reply:false still has meaning in play.
+export function activeStateForPrompt(group) {
+  if (!Array.isArray(group?.effects)) return group;
+  const { effects, ...rest } = group;
+  const active = effects.filter(effect => effect != null && effect.active !== false);
+  return active.length ? { ...rest, effects: active } : rest;
+}
+
+export function activeCharacterForPrompt(character) {
+  const hidden = new Set();
+  for (const key of ['temporary', 'variable']) {
+    const effects = character[key]?.effects;
+    if (Array.isArray(effects)) for (const e of effects) {
+      if (e?.active === false && e.id) hidden.add(key + '.effects#' + e.id);
+    }
+  }
+  const view = { ...character, temporary: activeStateForPrompt(character.temporary), variable: activeStateForPrompt(character.variable) };
+  // Project a copy. The stored key is internal and can anchor the next
+  // response on an English enum even when a Chinese description exists.
+  if (view.temporary && typeof view.temporary==='object' && ('expression' in view.temporary || 'expressionKey' in view.temporary)) {
+    const description=describeExpression(view.temporary);
+    view.temporary={...view.temporary};
+    delete view.temporary.expressionKey;
+    if(description)view.temporary.expression=description;
+    else if(view.temporary.expression)delete view.temporary.expression;
+  }
+  if (view.variable?.intimacy) {
+    view.variable = { ...view.variable, intimacy: intimacyForPlay(view.variable.intimacy) };
+  }
+  if (hidden.size && character.provenance_by_path) {
+    view.provenance_by_path = Object.fromEntries(Object.entries(character.provenance_by_path).filter(([path]) => !hidden.has(path)));
+  }
+  return view;
+}
+
+// Do not expand sparse NPC outfits. A missing layer is unknown for walk-ons,
+// while an explicitly cleared layer remains known on the next turn.
+function wearForPrompt(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  return Object.fromEntries(Object.entries(raw).map(([key, value]) =>
+    [key, value === null || (typeof value === 'string' && !value.trim()) ? '无' : value]));
+}
+
 function compactCharacter(character) {
-  const fixed = Object.fromEntries(Object.entries(character.fixed || {}).filter(([key]) => !/(?:media|image|avatar|portrait|outfit|wardrobe|sprite)/iu.test(key)));
+  const fixed = Object.fromEntries(Object.entries(character.fixed || {}).filter(([key]) => key!=='firstMessage'&&!/(?:media|image|avatar|portrait|outfit|wardrobe|sprite)/iu.test(key)));
   const clothingView = inspectCharacterClothing(character.variable?.clothing);
   const clothing = clothingView.format === 'legacy'
     ? { format: 'legacy', legacy_text: clothingView.legacy_text }
     : clothingView.format === 'layered'
-      ? { format: 'layered', layers: cleanObject(clothingView.layers) }
+      ? { format: 'layered', layers: cleanObject(wearForPrompt(character.variable.clothing)) }
       : clothingView.format === 'invalid'
         ? { format: 'invalid', errors: clothingView.errors }
         : null;
@@ -76,7 +123,7 @@ function compactCharacter(character) {
     variable: {
       ...(clothing ? { clothing } : {}),
       ...(character.variable?.attitude ? { attitude: text(character.variable.attitude, 240) } : {}),
-      ...(character.variable?.relationship ? { relationship: clone(character.variable.relationship) } : {}),
+      relationship: {...clone(character.variable?.relationship||{}), obedience:character.variable?.relationship?.obedience??0},
       ...(character.variable?.intimacy != null ? { intimacy: clone(character.variable.intimacy) } : {}),
       ...(character.variable?.socialIdentity ? { socialIdentity: text(character.variable.socialIdentity, 240) } : {}),
       ...(character.variable?.residentLocation ? { residentLocation: cleanObject(character.variable.residentLocation) } : {}),
@@ -100,11 +147,13 @@ function compactCharacter(character) {
 }
 
 function runtimeCharacter(character){
-  const fixed=Object.fromEntries(Object.entries(character.fixed||{}).filter(([key])=>!/(?:media|image|avatar|portrait|sprite)/iu.test(key)));
+  const fixed=Object.fromEntries(Object.entries(character.fixed||{}).filter(([key])=>key!=='firstMessage'&&!/(?:media|image|avatar|portrait|sprite)/iu.test(key)));
   const locks = character.extra?.chuanshu?.field_locks || {};
   const lockedFields = Object.entries(locks).filter(([, l]) => l && l.locked).map(([p]) => p);
   const extra=clone(character.extra||{});delete extra.chuanshu;delete extra.legacy;
   const variable=clone(character.variable||{});
+  if (variable.clothing) variable.clothing=wearForPrompt(variable.clothing);
+  variable.relationship={...variable.relationship,obedience:variable.relationship?.obedience??0};
   delete variable.possibilities;
   if(Array.isArray(variable.memories)){
     variable.memories=variable.memories.map((item)=>{
@@ -115,6 +164,7 @@ function runtimeCharacter(character){
   return {
     id:String(character.id),
     fixed:clone(fixed),
+    ...(character.temporaryNpc ? {temporaryNpc:true} : {}),
     temporary:clone(character.temporary||{}),
     variable,
     location:clone(character.location||character.temporary?.location||null),
@@ -126,7 +176,27 @@ function runtimeCharacter(character){
   };
 }
 function characterSilhouette(character){
-  return {id:String(character.id),name:character.fixed?.name||'',location:clone(character.location||character.temporary?.location||null),behavior:character.temporary?.behavior||'',psychology:character.temporary?.psychology||'',expression:character.temporary?.expression||'',pose:clone(character.temporary?.pose||{}),can_reply:false};
+  const fixed=character.fixed||{}, temporary=character.temporary||{};
+  const identity=[fixed.role,character.variable?.socialIdentity,...(Array.isArray(fixed.identityKeywords)?fixed.identityKeywords:[])];
+  const role=[...new Set(identity.filter(v=>typeof v==='string'&&v.trim()).map(v=>v.trim()))].join('、');
+  const location=character.location||temporary.location;
+  // Only a short, visible event about the last location travels with an off-screen role.
+  const place=location?.path?.at(-1);
+  const recent=character.variable?.memories?.findLast?.(m=>
+    typeof m?.text==='string' && (m.turn_id || (m.source==='manual' && place && m.text.includes(place))));
+  const conditions=(Array.isArray(temporary.effects)?temporary.effects:[]).filter(effect=>effect?.condition&&effect.active).map(effect=>effect.label);
+  return {
+    id:String(character.id),name:fixed.name||'',role:text(role,52),
+    last_location:location?.path?.length?clone(location.path):clone(location||null),
+    last_behavior:text(temporary.behavior,60),
+    ...(recent?{last_event:text(recent.text,52)}:{}),
+    ...(temporary.psychology?{psychology:text(temporary.psychology,60)}:{}),
+    ...(temporary.expression?{expression:text(temporary.expression,32)}:{}),
+    ...(temporary.pose?{pose:clone(temporary.pose)}:{}),
+    ...(conditions.length?{conditions}:{}),
+    ...(character.schedule_exception?{schedule_exception:true}:{}),
+    can_reply_on_arrival:!isIncapacitated(character)
+  };
 }
 
 function cleanObject(value, depth = 0) {
@@ -138,9 +208,12 @@ function cleanObject(value, depth = 0) {
 }
 
 /** Build a JSON-safe context without cutting serialized JSON at an arbitrary byte. */
-export function buildStoryContext({ world, cursor, action = '', sourceText = '', recentHistory = [], visibleCharacters = [], visibleEvents = [], budgetChars = 72000 }) {
+export function buildStoryContext({ world, cursor, action = '', sourceText = '', recentHistory = [], visibleCharacters = [], visibleEvents = [], budgetChars = 72000, numberPossibilities = false }) {
   const memoryView = projectMemoryCompression({...world, characters: visibleCharacters}, cursor);
-  visibleCharacters = visibleCharacters.map((character) => ({...character, variable: {...character.variable, memories: memoryView.characterMemories[String(character.id)] || character.variable?.memories || []}}));
+  visibleCharacters = visibleCharacters.map(character => activeCharacterForPrompt({
+    ...character,
+    variable: { ...character.variable, memories: memoryView.characterMemories[String(character.id)] || character.variable?.memories || [] }
+  }));
   const summaryCount = memoryView.validScopes.includes('world') ? world.memoryCompression.scopes.world.summary.length : 0;
   const worldMemories = summaryCount
     ? [...memoryView.worldMemories.slice(0, summaryCount), ...memoryView.worldMemories.slice(summaryCount).slice(-24)]
@@ -152,16 +225,26 @@ export function buildStoryContext({ world, cursor, action = '', sourceText = '',
     character_id: playerCharacterId,
     name: boundCharacter?.fixed?.name || '',
     role: boundCharacter?.fixed?.role || '',
+    ...(world.player?.situation ? { situation: world.player.situation } : {}),
     behavior: boundCharacter?.temporary?.behavior || '',
     pose: boundCharacter?.temporary?.pose || {},
     clothing: clone(boundCharacter?.variable?.clothing || world.player?.clothing || {}),
+    ...(boundCharacter?.temporary?.effects?.length?{effects:clone(boundCharacter.temporary.effects)}:{}),
     location: clone(world.player?.location || world.location || null)
-  } : cleanObject(world.player || {});
+  } : cleanObject(activeStateForPrompt(world.player || {}));
+  if (playerContext.clothing) playerContext.clothing=wearForPrompt(playerContext.clothing);
+  delete playerContext.field_locks;
+  const playerCard = playerCharacterId ? world.characters?.find(character => String(character.id) === playerCharacterId) : null;
+  const locks = playerLockedFields(world.player, playerCard);
+  if (locks.length) playerContext.locked_fields = locks;
   const signals = `${action}\n${sourceText}\n${world.scene?.title || ''}\n${world.scene?.summary || ''}`.toLocaleLowerCase();
   const matched = (collection) => collectionEntries(collection, cursor).filter((entry) => triggerMatch(entry, signals)).map((entry) => cleanObject(entry));
   const guest = c => c.temporaryNpc && !c.temporaryNpc.pinned;
   const sceneNpcs = visibleCharacters.filter(c=>guest(c) && c.present!==false && c.temporaryNpc.status==='active' && c.context_mode!=='silhouette').map(c=>cleanObject({
-    id:c.id,...c.fixed,behavior:c.temporary?.behavior,expression:c.temporary?.expression,hairStyle:c.variable?.hairStyle,can_reply:c.can_reply
+    id:c.id,...c.fixed,behavior:c.temporary?.behavior,expression:c.temporary?.expression,hairStyle:c.variable?.hairStyle,can_reply:c.can_reply,
+    ...(c.temporary?.pose && Object.values(c.temporary.pose).some(Boolean) ? {pose:c.temporary.pose} : {}),
+    ...(c.variable?.clothing && Object.keys(c.variable.clothing).length ? {clothing:wearForPrompt(c.variable.clothing)} : {}),
+    ...(c.temporary?.effects?.length?{effects:c.temporary.effects}:{})
   }));
   visibleCharacters = visibleCharacters.filter(c=>!guest(c));
   const context = {
@@ -194,15 +277,28 @@ export function buildStoryContext({ world, cursor, action = '', sourceText = '',
     spatial_links: cleanObject(world.spatialLinks || []),
     schedules: cleanObject(world.schedules || []),
     characters: world.character_policy==='rumu-runtime-v2'?visibleCharacters.filter((item)=>item.context_mode!=='silhouette').map(runtimeCharacter):visibleCharacters.map(compactCharacter),
-    ...(world.character_policy==='rumu-runtime-v2'?{character_silhouettes:visibleCharacters.filter((item)=>item.context_mode==='silhouette').map(characterSilhouette)}:{}),
-    recent_history: recentHistory.slice(-20).map((item) => ({ role: item.role, content: text(item.content, 1800) })),
+    ...(world.character_policy==='rumu-runtime-v2'?{character_silhouettes:visibleCharacters.filter((item)=>item.context_mode==='silhouette'&&item.present!==false).map(characterSilhouette)}:{}),
+    recent_history: recentHistory.map((item) => ({ role: item.role, ...(item.speaker ? {speaker:text(item.speaker,120)} : {}), content: text(item.content, 1800) })),
   };
 
+  // Do not expose long stable IDs on the story wire. Other readers keep
+  // the existing shape. No private prompt is added to a disabled condition.
+  const possibilityRefs = numberPossibilities ? context.possibilities : null;
+  if (possibilityRefs) {
+    context.possibilities = possibilityRefs.map(({id,...row},i)=>({n:i+1,...row}));
+  }
   const limit = Math.max(4000, Math.min(400000, Math.floor(Number(budgetChars) || 72000)));
   const omitted = [];
   const optionalCollections = ['recent_history', ...(world.character_policy==='rumu-runtime-v2'||memoryView.validScopes.includes('world')?[]:['world_memories']), 'records', 'decision_cards', 'skills', 'worldbook', 'visible_events', 'schedules', 'spatial_links', 'calendar'];
   let serialized = JSON.stringify(context);
   let size=serialized.length;
+  while (size > limit && context.recent_history.length) {
+    const next = context.recent_history.findIndex((item,i)=>i>0 && item.role==='user');
+    if (next < 0) break;
+    const removed = context.recent_history.splice(0,next);
+    size -= JSON.stringify(removed).length - 1;
+    if (!omitted.includes('earlier_turns')) omitted.push('earlier_turns');
+  }
   for (const key of optionalCollections) {
     if (size<=limit) break;
     const value=context[key];
@@ -227,6 +323,23 @@ export function buildStoryContext({ world, cursor, action = '', sourceText = '',
   return {
     context,
     serialized,
+    ...(possibilityRefs ? {possibilityRefs} : {}),
     manifest: { context_chars: serialized.length, budget_chars: limit, omitted_fields: omitted, included_fields: Object.keys(context) },
   };
+}
+// Count player turns, not persisted receipts, scene updates or individual speakers.
+export function dialogueHistory(messages, turns = 5) {
+  const limit = Math.max(0, Math.min(30, Math.floor(Number(turns))));
+  if (!limit) return [];
+  const result = [];
+  let count = 0;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (!['action','narrative','reply'].includes(m?.type) || !m.content?.trim()) continue;
+    const speaker = m.type === 'reply' ? m.display_name || m.character_id || m.speaker_id || '角色'
+      : m.type === 'action' ? '玩家' : '旁白';
+    result.push({role:m.role, speaker, content:m.content});
+    if (m.type === 'action' && ++count >= limit) break;
+  }
+  return result.reverse();
 }

@@ -16,6 +16,7 @@ const RELATIONSHIP_RULES = {
   affection: { min: -100, max: 100, initial: 0 },
   trust: { min: 0, max: 100, initial: 0 },
   familiarity: { min: 0, max: 100, initial: 0 },
+  obedience: { min: -100, max: 100, initial: 0, optional: true, deltaLimit: 200 },
 };
 
 function record(value) {
@@ -61,7 +62,9 @@ function timeValue(value) {
   return "";
 }
 
-function parseTimestamp(value) {
+// A datetime-local story clock is independent of the host's time zone.
+// Explicit offsets in imported ISO values keep their existing meaning.
+export function parseTimestamp(value) {
   if (typeof value !== "string") return NaN;
   const localIso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(value);
   return Date.parse(localIso ? `${value}Z` : value);
@@ -455,6 +458,7 @@ export function normalizeRelationship(value = {}) {
   const source = record(value) ? value : {};
   const result = clone(source);
   for (const [key, rule] of Object.entries(RELATIONSHIP_RULES)) {
+    if (rule.optional && !Object.hasOwn(source, key)) continue;
     const number = (typeof source[key] === "number" || (typeof source[key] === "string" && source[key].trim())) ? Number(source[key]) : NaN;
     result[key] = Number.isFinite(number) ? Math.max(rule.min, Math.min(rule.max, Math.round(number))) : rule.initial;
   }
@@ -465,8 +469,9 @@ export function applyRelationshipDelta(current = {}, delta = {}) {
   const next = normalizeRelationship(current);
   for (const [key, rule] of Object.entries(RELATIONSHIP_RULES)) {
     if (typeof delta?.[key] !== "number" || !Number.isFinite(delta[key])) continue;
-    const boundedDelta = Math.max(-5, Math.min(5, Math.round(delta[key])));
-    next[key] = Math.max(rule.min, Math.min(rule.max, next[key] + boundedDelta));
+    const limit=rule.deltaLimit??5;
+    const boundedDelta = Math.max(-limit, Math.min(limit, Math.round(delta[key])));
+    next[key] = Math.max(rule.min, Math.min(rule.max, (next[key]??rule.initial) + boundedDelta));
   }
   return next;
 }
@@ -543,6 +548,39 @@ export function applyEffectLifecycle(previousEffects, newEffects = [], options =
   }
   const addedEffects = normalizeEffects(newEffects, { idFactory });
   return [...oldEffects, ...addedEffects];
+}
+
+const conditionLabels = Object.freeze({injured:'受伤',ill:'生病',asleep:'睡眠',unconscious:'失去意识',dead:'死亡'});
+
+export function applyConditionChanges(effects, changes) {
+  if (!record(changes)) return effects;
+  const byId = new Map((Array.isArray(effects)?effects:[]).filter(record).map(effect => [effect.id,effect]));
+  for (const [name, value] of Object.entries(changes).slice(0,24)) {
+    const key = clean(name.normalize('NFC'), 80);
+    if (!key || ['__proto__','constructor','prototype'].includes(key)) continue;
+    const label = Object.hasOwn(conditionLabels,key)?conditionLabels[key]:key;
+    const id = `condition:${key}`;
+    const detail = clean(value, 80);
+    if (value === false) {
+      const previous = byId.get(id);
+      if (previous?.active) byId.set(id,{...previous,active:false});
+    } else if (value === true || detail) {
+      const previous = byId.get(id);
+      if (value === true && previous?.active) continue;
+      const [effect] = normalizeEffects([{id,label:detail && detail !== label ? `${label}（${detail}）` : label,
+        kind:'condition',condition:key,durationType:key==='dead'?'permanent':'persistent',active:true}]);
+      byId.set(id,effect);
+    }
+  }
+  return [...byId.values()];
+}
+
+export function isIncapacitated(character) {
+  return [character?.effects,character?.temporary?.effects,character?.variable?.effects].some(effects =>
+    Array.isArray(effects) && effects.some(effect => effect?.active !== false && (
+      ['asleep','unconscious','dead'].includes(effect?.condition) ||
+      ['死亡','已死亡','昏迷','失去意识','睡眠','熟睡'].includes(effect?.label)
+    )));
 }
 
 export function normalizeCalendar(input = {}) {
@@ -641,7 +679,7 @@ export function normalizeSchedules(list = [], { idFactory } = {}) {
   });
 }
 
-function activeScheduleException(character, now) {
+export function activeScheduleException(character, now) {
   const exceptions = Array.isArray(character.profile?.scheduleExceptions) ? character.profile.scheduleExceptions
     : Array.isArray(character.temporary?.scheduleExceptions) ? character.temporary.scheduleExceptions : [];
   return exceptions.find((item) => item?.lock === true || (item?.expiresAt && parseTimestamp(item.expiresAt) > parseTimestamp(now))) || null;
@@ -670,7 +708,7 @@ export function evaluatePresenceSchedule(world, protectedSpatialIds = []) {
   const schedules = normalizeSchedules(world.schedules).filter((schedule) => schedule.enabled);
   const now = world.time;
   for (const character of nextWorld.characters) {
-    if (!record(character) || character.present === false || protectedIds.has(character.id)) continue;
+    if (!record(character) || character.present === false || isIncapacitated(character) || protectedIds.has(character.id)) continue;
     if (sameScene(character.location, world.location, world.useSceneIds !== false, registry)) continue;
     if (activeScheduleException(character, now)) continue;
     let matched = null;

@@ -1,32 +1,40 @@
+import { bookBindingWrite, switchStoryBook } from './story-book-switch.mjs';
+import { sceneContinuity, contactConstraint } from './scene-continuity.mjs';
 import { rememberPlaces } from './place-memory.mjs';
 import { readStoryInstructions } from './story-instructions.mjs';
+import { freezeStoryStyle, normalizeStoryStyle } from './story-style-service.mjs';
 import { runTurnAttempts, prepareTurnOutput } from './turn-attempts.mjs';
-import { normalizePossibilities, applyPossibilityToggles } from './character-details.mjs';
-import { resolveTurnUndoTarget } from './story-turn-navigation.mjs';
+import { normalizePossibilities, applyPossibilityToggles, resolvePossibilityToggles } from './character-details.mjs';
+import { logicalUndoHead, resolveTurnUndoTarget, transferConflict, turnRedoTarget, undoAction } from './story-turn-navigation.mjs';
 import { normalizeChapterSegments, normalizeNavigationRules, navigationAnchor, navigationOptions } from '../../shared/domain/chapter-segment-navigation.mjs';
-import { snapshotStoryTime } from '../../shared/domain/story-time.mjs';
-import { normalizeTurnState } from '../../shared/domain/story-turn-state.mjs';
+import { parseTimestamp } from '../../shared/domain/world-runtime.mjs';
+import { advanceWorldTime, snapshotStoryTime } from '../../shared/domain/story-time.mjs';
+import { normalizeClothes, normalizeTurnState } from '../../shared/domain/story-turn-state.mjs';
 import { validateCard } from '../../shared/domain/card-adapter.mjs';
-import { canonicalStoryLocation, characterLocation, synchronizeStoryLocations } from '../../shared/domain/story-location-state.mjs';
+import { canonicalStoryLocation, characterLocation, placeNewRosterCharacter, synchronizeStoryLocations } from '../../shared/domain/story-location-state.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { canonicalJson } from '../../shared/schema/canonical.mjs';
 import { CHARACTER_TEXT_STATE_VERSION, ROLEPLAY_PROMPT_VERSION } from '../../shared/schema/versions.mjs';
-import { buildStoryContext, normalizeGenerationStrategy } from './story-context.mjs';
-import { buildSourceWindow, DEFAULT_SOURCE_WINDOW_CHARS, shiftSourcePosition } from '../../shared/domain/source-window.mjs';
+import { buildStoryContext, dialogueHistory, normalizeGenerationStrategy } from './story-context.mjs';
+import { buildSourceWindow, DEFAULT_MODEL_SOURCE_WINDOW_CHARS, DEFAULT_SOURCE_WINDOW_CHARS, shiftSourcePosition } from '../../shared/domain/source-window.mjs';
 import { projectCharacterAtSource, stampRuntimeFieldUpdates } from '../../shared/domain/character-visibility.mjs';
 import { applyCharacterFieldLocks, effectiveCharacterFieldLocks, refreshStoryCharacter } from '../../shared/domain/character-card-refresh.mjs';
 import { selectCharacterContext } from '../../shared/domain/character-context-policy.mjs';
-import { isCreativeInferencePath, missingCharacterProfile, REQUIRED_PROFILE_PATHS } from '../../shared/domain/character-profile-contract.mjs';
+import { describeExpression, isCreativeInferencePath, missingRuntimeProfile, REQUIRED_PROFILE_PATHS } from '../../shared/domain/character-profile-contract.mjs';
 import { actorEligible } from '../../shared/domain/character-state-projection.mjs';
 import { applyCharacterStatePatch } from '../../shared/domain/character-state-patch.mjs';
 import { appendCharacterObservation } from '../../shared/domain/character-state-patch.mjs';
-import { applyIntimacyCount, hasIntimacyTurnReceipt } from '../../shared/domain/intimacy-turn-state.mjs';
-import { isCharacterInferenceAllowedPath, isControlledCharacterStatePath, validateCharacterClothingPatch, inspectCharacterClothing, CHARACTER_CLOTHING_LAYERS } from '../../shared/domain/character-state-schema.mjs';
+import { applyIntimacyCount, hasIntimacyTurnReceipt, intimacyForPlay } from '../../shared/domain/intimacy-turn-state.mjs';
+import { isCharacterInferenceAllowedPath, isControlledCharacterStatePath, validateCharacterClothingPatch, inspectCharacterClothing, CHARACTER_CLOTHING_LAYERS, PLAYER_FIELD_CHARACTER_PATHS, playerLockedFields } from '../../shared/domain/character-state-schema.mjs';
 import { validateTurnElapsedMinutes, applyClothingLayerUpdate } from '../../shared/domain/story-turn-policy.mjs';
 import {
+  applyConditionChanges,
   applyEffectLifecycle,
   applyRelationshipDelta,
   evaluatePresenceSchedule,
+  activeScheduleException,
+  isIncapacitated,
+  getCalendarInfo,
   normalizeLocation,
   normalizeLocationRegistry,
   normalizeRelationship,
@@ -38,6 +46,7 @@ import {
 import { HttpError } from '../http/errors.mjs';
 import { assertLocationLocksPreserved } from './location-registry-authoring.mjs';
 import { sanitizeAndParseJson } from '../http/json-repair.mjs';
+import { memoryEntries, storyMemoryCursor } from '../../shared/domain/story-memory-visibility.mjs';
 import { autoCompressConfigFingerprint, normalizeAutoCompressConfig, validateAutoCompressConfig } from './story-memory-auto-compress.mjs';
 import { projectStoryTurns } from '../../shared/domain/story-turn-projection.mjs';
 
@@ -50,6 +59,41 @@ const TURN_INFERRED_DYNAMIC_PATHS = new Set([
   'temporary.behavior', 'temporary.expression', 'temporary.expressionKey', 'temporary.psychology',
   'temporary.pose.upper', 'temporary.pose.lower', 'variable.attitude'
 ]);
+
+// Use only the projected speakers for this turn. Older saves can carry a
+// neutral legacy label even when the player set an explicit lifetime count.
+function speakerIntimacyNote(visible) {
+  const facts = [];
+  for (const actor of visible) {
+    if (!actor.can_reply || actor.context_mode === 'silhouette' || (actor.temporaryNpc && !actor.temporaryNpc.pinned)) continue;
+    const count = actor.variable?.intimacy?.totalCount;
+    const name = actor.fixed?.name;
+    if (!name || !Number.isSafeInteger(count) || count < 0) continue;
+    facts.push(JSON.stringify(name) + (count === 0 ? '从未有过性经历（仍是处）' : '有过性经历'));
+  }
+  if (!facts.length) return '';
+  return '【本档私事】' + facts.join('、') + '。问到本人就据实回答，婚姻、旁人猜测和旧台词不能推翻。无关不提。';
+}
+
+function storyEffort(value) {
+  if(value==null)return 'auto';
+  if(!['auto','none','low','high','max'].includes(value))throw new HttpError(400,'story_effort_invalid','请选择可用的思考强度。');
+  return value;
+}
+
+// Each job and all of its repair attempts use the same story preference.
+// Leave existing connections and non-story operations untouched.
+export function storyThinkingRequest(connection,value) {
+  const level=storyEffort(value);
+  if(level==='auto')return {connection};
+  const options=connection.options||{};
+  const deepseek=/^deepseek(?:[.-]|$)/i.test(String(connection.model||'').split('/').at(-1));
+  const adapter=options.thinking_adapter ?? (deepseek?'deepseek':null);
+  const selected=adapter==='deepseek' && !options.thinking_adapter
+    ? {...connection,options:{...options,thinking_adapter:adapter}} : connection;
+  const effort=level==='max' && !['auto','deepseek','reasoning_effort'].includes(adapter)?'high':level;
+  return {connection:selected,enableThinking:level!=='none',reasoningEffort:effort};
+}
 
 export function storyTurnOutputBudget({ maxOutputTokens } = {}) {
   const configured=Number(maxOutputTokens);
@@ -114,6 +158,7 @@ async function assertCheckpointRequestActionAvailable(db,ownerId,sessionId,reque
 
 const FORBIDDEN_NUMERIC_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const LOCKABLE_CHARACTER_PATHS = new Set([...REQUIRED_PROFILE_PATHS, 'fixed.firstMessage']);
+const PLAYER_CARD_LOCKS = new Set(Object.values(PLAYER_FIELD_CHARACTER_PATHS));
 
 function changedLeafPaths(current, desired, prefix) {
   const paths = [];
@@ -127,7 +172,7 @@ function changedLeafPaths(current, desired, prefix) {
   return paths;
 }
 
-function updateCharacterFieldLocks(character, changedPaths, explicitLocks, revisionId) {
+function updateCharacterFieldLocks(character, changedPaths, explicitLocks, revisionId, { player = false } = {}) {
   if (explicitLocks != null && (!explicitLocks || typeof explicitLocks !== 'object' || Array.isArray(explicitLocks) || Object.keys(explicitLocks).length > 100)) {
     throw new HttpError(400, 'character_field_locks_invalid', '字段锁变更必须是最多 100 项的对象。');
   }
@@ -151,7 +196,8 @@ function updateCharacterFieldLocks(character, changedPaths, explicitLocks, revis
     if (locked) {
       if (valueAtPath(character, path) === undefined) throw new HttpError(400, 'character_field_lock_value_missing', `字段 ${path} 没有可锁定的值。`);
       setLock(path);
-    } else delete locks[path];
+    } else if (player && PLAYER_CARD_LOCKS.has(path)) locks[path] = { locked: false, origin: 'user' };
+    else delete locks[path];
   }
   character.extra = { ...extra, chuanshu: { ...chuanshu, field_locks: locks } };
 }
@@ -257,6 +303,41 @@ function characterReferences(world, characterId) {
     }
   }
   return references;
+}
+
+// Called only for an explicit in-story deletion. Keep the saved transcript
+// readable and unlink active references without touching the source card.
+function detachRosterReferences(world, character) {
+  const id = String(character.id);
+  const excludes = value => String(value) !== id;
+  const unlink = (entry, key) => {
+    if (!Array.isArray(entry?.[key]) || entry[key].every(excludes)) return false;
+    entry[key] = entry[key].filter(excludes);
+    return true;
+  };
+  for (const place of world.locationRegistry || []) unlink(place, 'residentCharacterIds');
+  for (const schedule of world.schedules || []) {
+    // Empty targets mean everybody. Preserve a personal schedule but stop it.
+    if (unlink(schedule, 'targetCharacterIds') && !schedule.targetCharacterIds.length && !schedule.targetRoles?.length) {
+      schedule.enabled = false;
+    }
+  }
+  for (const event of Object.values(world.events || {})) {
+    if (String(event?.character_id || '') === id) delete event.character_id;
+    unlink(event, 'character_ids');
+    unlink(event, 'targetCharacterIds');
+  }
+  for (const message of world.messages || []) {
+    if (String(message?.speaker_id || '') !== id && String(message?.character_id || '') !== id) continue;
+    // A saved speaker name belongs to the original message, including after a rename.
+    const label = String(message.display_name || '').trim();
+    if (!label || label === id || label === 'character:' + id) {
+      message.display_name = character.fixed?.name || character.name || '角色';
+    }
+    for (const field of ['speaker_id', 'character_id']) {
+      if (String(message[field] || '') === id) delete message[field];
+    }
+  }
 }
 
 export function characterRemovalReferences(world, characterId) {
@@ -399,24 +480,30 @@ function parseOutput(text, finishReason = '') {
 function supplementNpc(character, values, evidence) {
   for (const [key,limit] of Object.entries({role:160,description:1200,appearance:500,body:500,background:500,hairColor:120,hairStyle:160,behavior:320,expression:160,psychology:320})) {
     const section = ['behavior','expression','psychology'].includes(key) ? 'temporary' : key==='hairStyle' ? 'variable' : 'fixed';
-    const value = values[key] ?? values[section]?.[key];
+    const value = key==='expression' ? describeExpression({
+      expression:values.expression ?? values.temporary?.expression,
+      expressionKey:values.expressionKey ?? values.temporary?.expressionKey
+    }) : values[key] ?? values[section]?.[key];
     if (typeof value !== 'string' || !value.trim() || character.extra?.chuanshu?.field_locks?.[section+'.'+key]?.locked) continue;
-    const display=key==='expression' && /^neutral$/i.test(value.trim())?'神色平静':value.trim();
-    (character[section]??={})[key] = Array.from(display).slice(0,limit).join('');
+    (character[section]??={})[key] = Array.from(value.trim()).slice(0,limit).join('');
     if (section==='fixed' && evidence) (character.temporaryNpc.fieldSources??={})[key]=evidence;
   }
 }
 
-function temporaryInScene(c,world) {
-  return isActiveTemporaryNpc(c) && sameScene(c.location||world.location,world.location,world.useSceneIds!==false,world.locationRegistry||[]);
+const TEMPORARY_NPC_GRACE_TURNS = 5;
+
+function temporaryInContact(character,world) {
+  if(!isActiveTemporaryNpc(character)||character.present===false)return false;
+  if(character.sceneParticipation?.mode==='remote')return actorEligible(character);
+  return character.sceneParticipation?.mode!=='none' &&
+    sameScene(character.location||world.location,world.location,world.useSceneIds!==false,world.locationRegistry||[]);
 }
 function retireExtras(world) {
   const retired = new Map();
   world.characters = world.characters.filter(c => {
-    if(inStoryCast(c,world)) return true;
+    if(isActiveTemporaryNpc(c)||inStoryCast(c,world)) return true;
     // Explicit author references must keep resolving, including in older saves.
     c.present=false;
-    if(c.temporaryNpc.status==='active')c.temporaryNpc.status='expired';
     if(characterReferences(world,String(c.id)).some(r=>r.kind!=='message_speaker'))return true;
     retired.set(String(c.id),c.fixed?.name);
     return false;
@@ -432,11 +519,33 @@ function retireExtras(world) {
 }
 
 function inStoryCast(c,world) {
-  return !c.temporaryNpc || c.temporaryNpc.pinned===true || temporaryInScene(c,world) || String(c.id)===world.player?.character_id;
+  return !c.temporaryNpc || c.temporaryNpc.pinned===true || temporaryInContact(c,world) || String(c.id)===world.player?.character_id;
 }
 
 function isActiveTemporaryNpc(character) {
-  return character?.temporaryNpc?.status==='active'&&character.present!==false&&Number(character.temporaryNpc.remainingTurns??1)>0;
+  return character?.temporaryNpc?.status==='active';
+}
+
+function ageTemporaryNpcs(world, previous, intent, replies) {
+  const responding = new Set(replies.map(reply=>String(reply.id)));
+  const earlier = new Map(previous.characters.map(character=>[String(character.id),character]));
+  for(const character of world.characters){
+    if(!isActiveTemporaryNpc(character)||character.temporaryNpc.pinned||String(character.id)===world.player?.character_id)continue;
+    const id=String(character.id);
+    const name=String(character.fixed?.name||'').trim();
+    if(temporaryInContact(character,world)||temporaryInContact(earlier.get(id),previous)
+        || responding.has(id)||(name.length>=2&&String(intent.action||'').includes(name))
+        || Number(character.temporaryNpc.createdTurn)>=world.turn){
+      character.temporaryNpc.remainingTurns=TEMPORARY_NPC_GRACE_TURNS;
+      continue;
+    }
+    const remaining=Number(character.temporaryNpc.remainingTurns);
+    character.temporaryNpc.remainingTurns=Math.max(0,(Number.isSafeInteger(remaining)?remaining:TEMPORARY_NPC_GRACE_TURNS)-1);
+    if(character.temporaryNpc.remainingTurns===0){
+      character.temporaryNpc.status='expired';
+      character.present=false;
+    }
+  }
 }
 
 function quoteMatchesText(targetText, quote) {
@@ -600,6 +709,7 @@ function playerDestination(output,world,intent,movements,proposed,spatialChanges
   const playerMove=movements.findLast(row=>ids.has(row.character_id)&&(row.action==='stay'||(row.action==='move'&&row.location)));
   const boundChange=proposed.find(row=>ids.has(row.id));
   const candidates=[output.world?.location,output.player?.location,output.world?.player?.location,
+    Array.isArray(output.playerSituation?.path) && {path:output.playerSituation.path},
     playerMove?.action==='move' && (playerMove.location||playerMove.destination),
     boundChange?.temporary?.location,boundChange?.location,output.sceneProgression?.playerLocation];
   const resolve=value=>{
@@ -642,13 +752,6 @@ function playerDestination(output,world,intent,movements,proposed,spatialChanges
   return {location:destination,description:origin?.location?.description};
 }
 
-function advanceWorldTime(value, elapsedMinutes) {
-  const current = String(value || '');
-  const date = new Date(current);
-  if (!current || !Number.isFinite(date.getTime())) return current;
-  return new Date(date.getTime() + elapsedMinutes * 60000).toISOString();
-}
-
 function eventEntries(events) {
   return Array.isArray(events) ? events.map((event, index) => [String(event?.id || event?.event_id || index), event])
     : Object.entries(events || {}).map(([id, event]) => [String(event?.id || event?.event_id || id), event]);
@@ -666,8 +769,7 @@ function objectiveTimeEventsDue(state, output) {
   const elapsed = Math.max(0, Math.floor(Number(output.elapsedMinutes) || 0));
   const beforeElapsed = Math.max(0, Number(world.elapsed_minutes) || 0);
   const afterElapsed = beforeElapsed + elapsed;
-  const beforeTime = Date.parse(String(world.time || ''));
-  const afterTime = Date.parse(advanceWorldTime(world.time, elapsed));
+  const afterTime = parseTimestamp(advanceWorldTime(world.time, elapsed));
   const events = eventEntries(world.events).map(([id, event]) => ({ ...(event && typeof event === 'object' ? event : {}), id: String(event?.id || event?.event_id || id) }));
   const statusById = new Map(events.map((event) => [String(event.id), String(event.status || 'available')]));
   return events.filter((event) => {
@@ -682,7 +784,7 @@ function objectiveTimeEventsDue(state, output) {
     if (kind !== 'objective_time') return false;
     const elapsedDeadline = Number(trigger.at_elapsed_minutes ?? trigger.elapsed_minutes ?? event.at_elapsed_minutes);
     const hasElapsedDeadline = Number.isFinite(elapsedDeadline) && elapsedDeadline >= 0 && elapsedDeadline <= afterElapsed;
-    const timeDeadline = Date.parse(String(trigger.at_time || event.at_time || ''));
+    const timeDeadline = parseTimestamp(String(trigger.at_time || event.at_time || ''));
     const hasTimeDeadline = Number.isFinite(timeDeadline) && Number.isFinite(afterTime) && timeDeadline <= afterTime;
     return hasElapsedDeadline || hasTimeDeadline;
   });
@@ -691,6 +793,23 @@ function objectiveTimeEventsDue(state, output) {
 function resolveSourceAdvancement(output, state, intent) {
   const policy = intent.advance_policy || (intent.advance === false ? 'stay' : 'advance');
   const dueEvents = objectiveTimeEventsDue(state, output);
+  if (policy === 'codepoints') {
+    const eventIds = dueEvents.map((event) => String(event.id || event.event_id || ''));
+    let requested = output.sourceAdvanceCodepoints;
+    const quote = typeof output.sourceAdvanceThrough==='string' ? output.sourceAdvanceThrough.trim() : '';
+    // The same source prefix can be advanced by natural actions and by an explicit continuation.
+    if ((intent.followSource || (Number.isSafeInteger(requested) && requested>0)) && quote && quote.length<=120) {
+      const source=intent.source_text+(intent.followingText || '');
+      const pos=source.indexOf(quote);
+      if (pos>=0 && pos===source.lastIndexOf(quote) && (Array.from(quote).length>=4 || source.endsWith(quote))) {
+        requested=Array.from(source.slice(0,pos+quote.length)).length;
+      }
+    }
+    const range = intent.source_range;
+    const available = state.cursor.chapter_end ? 0 : range.end - range.start + (intent.continuation_length || 0);
+    const codepoints = Number.isSafeInteger(requested) ? Math.max(0, Math.min(requested, available)) : 0;
+    return { advance: codepoints > 0, reason: 'codepoints', codepoints, event_ids:eventIds };
+  }
   const modelDecision = output.sourceProgression && typeof output.sourceProgression === 'object' ? output.sourceProgression : {};
   const reason = String(modelDecision.reason || 'unclear');
   if (dueEvents.length) return { advance: true, reason: 'objective_time', event_ids: dueEvents.map((event) => String(event.id || event.event_id || '')) };
@@ -864,7 +983,7 @@ function prepareIntimacyDelta(change, character, world, intent, participatingIds
     if (Object.hasOwn(change, 'intimacyPartnerId')) throw new HttpError(422, 'intimacy_partner_invalid', 'intimacyPartnerId 只能与 intimacyDelta: 1 同时使用。');
     return;
   }
-  if (change.intimacyDelta !== 1) throw new HttpError(422, 'intimacy_delta_invalid', '亲密次数增量只能是 1。');
+  if (change.intimacyDelta !== 1 && change.intimacyDelta !== '1') throw new HttpError(422, 'intimacy_delta_invalid', '亲密次数增量只能是 1。');
   if (Object.hasOwn(change.variable || {}, 'intimacy')) throw new HttpError(422, 'intimacy_duplicate', '亲密次数只能通过 intimacyDelta 增加，不能同时直接改写 intimacy 对象。');
 
   const boundPlayerId = String(world.player?.character_id || '');
@@ -873,13 +992,19 @@ function prepareIntimacyDelta(change, character, world, intent, participatingIds
     : String(world.player?.name || '玩家').trim();
   if (Object.hasOwn(change, 'intimacyPartnerId')) {
     const requestedId = String(change.intimacyPartnerId || '').trim();
-    const partnerId = resolveCharacterIdentifier(requestedId);
-    const partner = characterMap.get(partnerId);
-    const isBoundPlayer = partnerId === boundPlayerId;
-    if (!requestedId || !partner || partnerId === String(change.id) || (!participatingIds.has(partnerId) && !isBoundPlayer)) {
+    const resolved = resolveCharacterIdentifier(requestedId);
+    const explicitPlayer = !characterMap.has(resolved) && ['player','玩家',String(world.player?.name||'').trim()].filter(Boolean).includes(requestedId);
+    if (!explicitPlayer) {
+      const partner = characterMap.get(resolved);
+      if (!partner || resolved === String(change.id) || (!participatingIds.has(resolved) && resolved !== boundPlayerId)) {
+        throw new HttpError(422, 'intimacy_partner_invalid', '亲密对象必须是本轮参与的另一角色。');
+      }
+      partnerName = String(partner.fixed?.name || partner.name || '').trim();
+    } else if (boundPlayerId===String(change.id)) {
       throw new HttpError(422, 'intimacy_partner_invalid', '亲密对象必须是本轮参与的另一角色。');
     }
-    partnerName = String(partner.fixed?.name || partner.name || '').trim();
+  } else if (boundPlayerId===String(change.id) || [...participatingIds].some(id=>String(id)!==String(change.id)&&String(id)!==boundPlayerId)) {
+    throw new HttpError(422, 'intimacy_partner_invalid', '参与者有多种可能时需要明确填写对象。');
   }
   const previousIntimacy = character.variable?.intimacy && typeof character.variable.intimacy === 'object' && !Array.isArray(character.variable.intimacy)
     ? clone(character.variable.intimacy)
@@ -984,8 +1109,8 @@ function preserveLegacyClothingText(character, intent) {
   } };
 }
 
-const RELATION_KEYS=['affection','trust','familiarity'];
-const RELATION_ALIASES={affection:['affection','好感','好感度'],trust:['trust','信任','信任度'],familiarity:['familiarity','熟悉','熟悉度']};
+const RELATION_KEYS=['affection','trust','familiarity','obedience'];
+const RELATION_ALIASES={affection:['affection','好感','好感度'],trust:['trust','信任','信任度'],familiarity:['familiarity','熟悉','熟悉度'],obedience:['obedience','服从','服从度']};
 function relationshipNumber(source,metric) {
   for(const key of RELATION_ALIASES[metric]){
     const v=source?.[key];
@@ -1005,13 +1130,13 @@ function relationshipPatch(change,character) {
     const delta=deltas.map(value=>relationshipNumber(value,metric)).find(Number.isFinite);
     const value=relationshipNumber(absolute,metric);
     if(Number.isFinite(delta))patch[metric]=applyRelationshipDelta(current,{[metric]:delta})[metric];
-    else if(Number.isFinite(value))patch[metric]=Math.min(100,Math.max(metric==='affection'?-100:0,Math.round(value)));
+    else if(Number.isFinite(value))patch[metric]=Math.min(100,Math.max(['affection','obedience'].includes(metric)?-100:0,Math.round(value)));
   }
   if(!Object.keys(patch).some(metric=>patch[metric]!==current[metric]))return null;
   return {...current,...patch};
 }
 
-// The paged transcript excludes audit rows. Expose just the last turn's three score differences.
+// The paged transcript excludes audit rows. Expose just the last turn's score differences.
 function latestRelationshipChanges(messages) {
   const turn=messages.findLast(item=>item?.type==='narrative')?.turn_id;
   if(!turn)return [];
@@ -1043,10 +1168,11 @@ function summarizeCharacterChanges(beforeWorld, afterWorld, intent) {
           }
         } else if (['memories', 'effects', 'development', 'scheduleExceptions'].includes(key) && Array.isArray(newGroup[key])) {
           const oldItems = Array.isArray(oldGroup[key]) ? oldGroup[key] : [];
-          const oldIds = new Set(oldItems.map((item) => String(item?.id || item?.text || item)));
+          const oldById = new Map(oldItems.map(item => [String(item?.id || item?.text || item),item]));
           for (const item of newGroup[key]) {
-            if (oldIds.has(String(item?.id || item?.text || item))) continue;
-            result.push({ character_id: String(character.id), display_name: name, path, item_id: item?.id || null, after: clone(item), turn_id: intent.turn_id });
+            const earlier=oldById.get(String(item?.id || item?.text || item));
+            if (earlier!==undefined && (key!=='effects'||!item?.condition||sameValue(earlier,item))) continue;
+            result.push({ character_id: String(character.id), display_name: name, path, item_id: item?.id || null, ...(earlier!==undefined?{before:clone(earlier)}:{}), after: clone(item), turn_id: intent.turn_id });
           }
         } else if (!sameValue(oldGroup[key], newGroup[key])) {
           result.push({ character_id: String(character.id), display_name: name, path, before: clone(oldGroup[key] ?? null), after: clone(newGroup[key] ?? null), turn_id: intent.turn_id });
@@ -1069,6 +1195,7 @@ function optionalTurnValue(read) {
 }
 
 function turnWardrobe(value) {
+  value=normalizeClothes(value);
   const patch={};
   for (const layer of CHARACTER_CLOTHING_LAYERS) {
     if (!value || !Object.hasOwn(value,layer)) continue;
@@ -1078,9 +1205,9 @@ function turnWardrobe(value) {
   return patch;
 }
 
-function turnPose(value) {
+function turnPose(value, locks = null) {
   const pose={};
-  for(const key of ['upper','lower']) if(typeof value?.[key]==='string') pose[key]=value[key].slice(0,400);
+  for(const key of ['upper','lower']) if(!locks?.has(`pose.${key}`)&&typeof value?.[key]==='string') pose[key]=value[key].slice(0,400);
   return pose;
 }
 
@@ -1102,7 +1229,7 @@ export function validateAndApply(output, state, intent, sessionId, usage = null,
 function combineCharacterRows(rows) {
   const groups=new Map();
   const record=value=>value && typeof value==='object' && !Array.isArray(value);
-  const objects=new Set(['profile','temporary','variable','pose','clothing','relationship','relationshipDelta','relationship_delta']);
+  const objects=new Set(['profile','temporary','variable','pose','clothing','relationship','relationshipDelta','relationship_delta','conditionChanges']);
   const lists=new Set(['memoryAdditions','developmentAdditions','effects','scheduleExceptions','field_provenance']);
   function merge(left,right,depth=0) {
     const result={...left};
@@ -1150,6 +1277,34 @@ function combineReplyRows(rows) {
     result.push({...row,text});
   }
   return result;
+}
+
+// The source preview can be arbitrarily long, even while the action takes
+// place at the same point. A memory becomes known at the committed progress.
+// A turn changes the live character at the committed cursor, even when
+// the player reads ahead or advances zero codepoints. Source evidence keeps
+// its own coordinates and is never made visible by this timestamp.
+function committedTurnPoint(state, intent) {
+  const range = intent.source_range || {};
+  return {
+    chapter_index: Number(range.chapter_index ?? state.cursor?.chapter_index ?? 0),
+    offset: Number(intent.memory_offset ?? range.start ?? state.cursor?.next_offset ?? range.end ?? 0),
+    document_revision: intent.document_revision || null,
+    turn_id: intent.turn_id,
+    basis: 'committed_turn'
+  };
+}
+
+function memoryLines(value, limit) {
+  const values = Array.isArray(value) ? value : [value];
+  const result = new Set();
+  for (const item of values) {
+    const text = typeof item === 'string' ? item : item?.text;
+    if (typeof text !== 'string' || !text.trim()) continue;
+    result.add(text.trim());
+    if (result.size >= limit) break;
+  }
+  return [...result];
 }
 
 function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared=false) {
@@ -1205,13 +1360,27 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
   }
   const visibleIds=new Set(intent.known_character_ids||intent.visible_character_ids||[]);
   const participatingIds=new Set(intent.participating_character_ids||intent.visible_character_ids||[]);
-  const arrivalIds=new Set(intent.arrival_character_ids||[]);
+  const rosterIds=new Set(intent.roster_arrival_ids||[]);
+  const arrivalIds=new Set([...(intent.arrival_character_ids||[]),...rosterIds]);
   const sceneEligibleIds=new Set([...participatingIds,...arrivalIds]);
   const allowedStateUpdateIds=new Set(intent.allowed_state_update_ids||intent.visible_character_ids||[]);
   const oldWorld=clone(world);
   const strategy=normalizeGenerationStrategy(world.generationStrategy);
   const npcAliases=new Map();
   const enteringHere=[];
+  // Route sparse NPC state through the same locks, provenance and merge as the roster.
+  const npcState=[];
+  const applyNpcDetails=(character,change,evidence)=>{
+    supplementNpc(character,change,evidence);
+    const clothing=turnWardrobe(change.clothing ?? change.variable?.clothing);
+    const rawPose=change.pose ?? change.temporary?.pose;
+    const pose=turnPose(typeof rawPose==='string'?{upper:rawPose}:rawPose);
+    if(!Object.keys(clothing).length && !Object.keys(pose).length) return;
+    npcState.push({id:character.id,
+      ...(Object.keys(clothing).length?{variable:{clothing}}:{}),
+      ...(Object.keys(pose).length?{temporary:{pose}}:{}),
+      ...(Array.isArray(change.field_provenance)?{field_provenance:change.field_provenance}:{})});
+  };
   for(const [index,change] of npcChanges.entries()){
     if(!change || typeof change!=='object')continue;
     if(change.op==='create' && world.characters.filter(c=>isActiveTemporaryNpc(c)&&!c.temporaryNpc.pinned).length>=12) continue;
@@ -1220,7 +1389,7 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
       const name=String(change.name||'').trim();
       if(!/^npc_[a-zA-Z0-9_-]{1,48}$/u.test(alias)||npcAliases.has(alias)||characterMap.has(alias))continue;
       if(!name||name.length>120||String(change.role||'').length>160||String(change.description||'').length>1200)continue;
-      if(world.characters.some((character)=>inStoryCast(character,world)&&String(character.fixed?.name||'').toLocaleLowerCase()===name.toLocaleLowerCase()))continue;
+      if(world.characters.some((character)=>(inStoryCast(character,world)||isActiveTemporaryNpc(character))&&String(character.fixed?.name||'').toLocaleLowerCase()===name.toLocaleLowerCase()))continue;
       const evidence=optionalTurnValue(()=>validateNpcEvidence(change,intent,strategy));
       if(!evidence) continue;
       const id=`npc_${randomUUID()}`;
@@ -1232,10 +1401,10 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
         variable:{relationship:{affection:0,trust:0,familiarity:0},memories:[]},
         location:(change.location && optionalTurnValue(()=>validateStoryLocation(change.location,world))) || clone(world.location),
         present:true,sceneParticipation:{mode:'local'},
-        temporaryNpc:{status:'active',createdTurn,remainingTurns:5,provenance:{source_quote:evidence.source_quote,action_quote:evidence.action_quote}},
+        temporaryNpc:{status:'active',createdTurn,remainingTurns:TEMPORARY_NPC_GRACE_TURNS,provenance:{source_quote:evidence.source_quote,action_quote:evidence.action_quote}},
       };
       if(!change.location)enteringHere.push(character);
-      supplementNpc(character,change,evidence);
+      applyNpcDetails(character,change,evidence);
       world.characters.push(character);characterMap.set(id,character);npcAliases.set(alias,id);visibleIds.add(id);participatingIds.add(id);sceneEligibleIds.add(id);allowedStateUpdateIds.add(id);
     }else if(change.op==='update'){
       const ref=change.id||change.character_id||change.name;
@@ -1243,12 +1412,7 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
       const character=characterMap.get(id);
       if(!visibleIds.has(id)||!isActiveTemporaryNpc(character)||strategy.npc_policy==='disabled')continue;
       const evidence=optionalTurnValue(()=>validateNpcEvidence(change,intent,strategy));
-      if(evidence)supplementNpc(character,change,evidence);
-    }else if(change.op==='dismiss'){
-      const id=String(change.id||'');
-      const character=characterMap.get(id);
-      if(!character||!visibleIds.has(id)||!isActiveTemporaryNpc(character)||character.temporaryNpc.pinned)continue;
-      character.temporaryNpc.status='dismissed';character.temporaryNpc.dismissedTurn=(Number(world.turn)||0)+1;character.present=false;
+      if(evidence)applyNpcDetails(character,change,evidence);
     }
   }
   const characterNameToId = new Map();
@@ -1264,6 +1428,7 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
     if (npcAliases.has(raw)) return npcAliases.get(raw);
     if (characterMap.has(raw)) return raw;
     const stripped = raw.replace(/^character:/u, '').trim();
+    if (characterMap.has(stripped)) return stripped;
     if (characterNameToId.has(stripped) && characterNameToId.get(stripped)) {
       return characterNameToId.get(stripped);
     }
@@ -1275,64 +1440,7 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
     movement.character_id=resolveCharacterIdentifier(movement.character_id||movement.id||movement.actor_id);
     if(movement.action==='move' && !movement.location && movement.destination)movement.location=movement.destination;
   }
-  proposed=combineCharacterRows(proposed);
-  const temporaryKeys=new Set(['behavior','expression','expressionKey','psychology','pose','holdingItem','effects','scheduleExceptions','location']);
-  const variableKeys=new Set(['hairStyle','clothing','attitude','relationship','intimacy','socialIdentity','residentLocation','effects','sceneActivity']);
-  const provenanceByChange=new Map();
-  for(const change of proposed){
-    const characterId=String(change.id||'');
-    if(!characterMap.has(characterId)||!allowedStateUpdateIds.has(characterId)) continue;
-    change.temporary=turnFields({...change.profile,...change.temporary},temporaryKeys);
-    delete change.profile;
-    const relationship=relationshipPatch(change,characterMap.get(characterId));
-    change.variable=turnFields(change.variable,variableKeys);
-    delete change.variable.relationship;
-    change.nextRelationship=relationship;
-    if(change.temporary.pose) change.temporary.pose=turnPose(change.temporary.pose);
-    for(const group of [change.variable,change.temporary]) {
-      for (const key of ['effects','scheduleExceptions']) {
-        if (!Array.isArray(group[key])) delete group[key];
-        else group[key]=group[key].filter(item=>item && typeof item==='object'&&!Array.isArray(item));
-      }
-    }
-    if(change.memoryAdditions!=null&&!Array.isArray(change.memoryAdditions))change.memoryAdditions=[];
-    if((change.memoryAdditions||[]).length>4)change.memoryAdditions=change.memoryAdditions.slice(0,4);
-    if(change.developmentAdditions!=null&&!Array.isArray(change.developmentAdditions))change.developmentAdditions=[];
-    if((change.developmentAdditions||[]).length>2)change.developmentAdditions=change.developmentAdditions.slice(0,2);
-    // Relationship numbers are merged independently from appearance and behavior below.
-    if (Object.hasOwn(change,'intimacyDelta')) delete change.variable.intimacy;
-    optionalTurnValue(()=>prepareIntimacyDelta(change,characterMap.get(characterId),world,intent,participatingIds,characterMap,resolveCharacterIdentifier));
-    if(Object.hasOwn(change.variable,'clothing')){
-      const clothingPatch=turnWardrobe(change.variable.clothing);
-      const char = characterMap.get(characterId);
-      const explicitLocks = effectiveCharacterFieldLocks(char, intent.branch_id);
-      const lockedLayers = Object.entries(explicitLocks)
-        .filter(([path, lock]) => lock && lock.locked && path.startsWith('variable.clothing.'))
-        .map(([path]) => path.slice('variable.clothing.'.length));
-      const { updatedClothing, changedLayers, lockedAttempts } = applyClothingLayerUpdate(
-        char.variable?.clothing || {},
-        clothingPatch,
-        lockedLayers
-      );
-      if (lockedAttempts?.length) {
-        intent.locked_clothing_attempts = intent.locked_clothing_attempts || [];
-        intent.locked_clothing_attempts.push({
-          character_id: characterId,
-          name: String(char.fixed?.name || char.name || '角色'),
-          attempts: lockedAttempts
-        });
-      }
-      const filteredPatch = {};
-      for (const layer of changedLayers) {
-        filteredPatch[layer] = updatedClothing[layer];
-      }
-      change.variable.clothing = filteredPatch;
-    }
-    const provenance=optionalTurnValue(()=>fieldProvenanceFor(change,intent));
-    if(!provenance) continue;
-    provenanceByChange.set(change,provenance);
-    changes.push(change);
-  }
+  proposed=combineCharacterRows([...npcState,...proposed]);
   const validReplies = [];
   for(const reply of combineReplyRows(replies)) {
     const replyId = String(reply.id || '');
@@ -1340,6 +1448,9 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
       continue;
     }
     if(characterMap.has(replyId)) {
+      const speaker=characterMap.get(replyId);
+      if(speaker.temporaryNpc&&!sceneEligibleIds.has(replyId))continue;
+      if(isRuntimeTurn && speaker.present===false)continue;
       validReplies.push(reply);
     } else {
       // 未生成或未入册的路人/旁白对白，作为路人台词记录，不因未生成角色卡而中断故事
@@ -1356,8 +1467,19 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
     const move={...rawMove};
     const id=String(move.character_id||'');
     if(!characterMap.has(id)||!sceneEligibleIds.has(id)||id===String(world.player?.character_id||''))continue;
+    if(move.action==='move' && typeof move.location==='string' && /^(?:none|null)$/iu.test(move.location.trim())){
+      move.action='none';
+      delete move.location;
+    }
+    if(rosterIds.has(id) && (move.action!=='move'||activeScheduleException(characterMap.get(id),world.time)))continue;
+    const actor=characterMap.get(id);
+    if(move.action==='move'&&move.carried!==true&&isIncapacitated(actor)){
+      const effects=applyConditionChanges(actor.temporary?.effects,proposed.find(change=>change.id===id)?.conditionChanges);
+      if(isIncapacitated({...actor,temporary:{...actor.temporary,effects}}))continue;
+    }
     if(spatialIds.has(id))continue;
     if(!['stay','move','remote','none'].includes(move.action))continue;
+    if(move.action==='none'&&actor.temporaryNpc&&validReplies.some(reply=>String(reply.id)===id))continue;
     if(move.action==='move'){
       if (!move.location) continue;
       move.location=optionalTurnValue(()=>validateStoryLocation(move.location,world));
@@ -1390,10 +1512,12 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
     validEventChanges.push(change);
   }
   const boundPlayerId=String(world.player?.character_id||'');
+  const boundPlayer = boundPlayerId ? characterMap.get(boundPlayerId) : null;
+  const playerLocks = new Set(playerLockedFields(world.player, boundPlayer));
   const player = output.player || {};
   const playerPatch = {};
-  if(typeof player.behavior==='string') world.player.behavior=playerPatch.behavior=player.behavior.slice(0,500);
-  const pose=turnPose(player.pose);
+  if(!playerLocks.has('behavior')&&typeof player.behavior==='string') world.player.behavior=playerPatch.behavior=player.behavior.slice(0,500);
+  const pose=turnPose(player.pose,playerLocks);
   if(Object.keys(pose).length) {playerPatch.pose=pose;world.player.pose={...world.player.pose,...pose};}
   world.elapsed_minutes=(Number(world.elapsed_minutes)||0)+Math.floor(elapsed);
   if (elapsed>0) world.time=advanceWorldTime(world.time,elapsed);
@@ -1402,17 +1526,143 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
     world.location=clone(arrival.location);
     world.player.location=clone(world.location);
     world.location_initialized=true;
+    // One shared destination is enough for explicitly named local companions.
+    // An individual move (including stay or leave) always wins.
+    if (!sameScene(oldWorld.location,world.location,world.useSceneIds!==false,world.locationRegistry||[])) {
+      for (const ref of arrivalParty(output,oldWorld,characterNameToId,world.location)) {
+        const key=typeof ref==='string' ? ref : ref?.character_id ?? ref?.id ?? ref?.name;
+        if (typeof key!=='string' || !key.trim()) continue;
+        const id=resolveCharacterId(key) || resolveCharacterIdentifier(key);
+        const actor=characterMap.get(id);
+        if (!actor || !participatingIds.has(id) || spatialIds.has(id) || id===boundPlayerId ||
+          actor.present===false || isIncapacitated(actor) ||
+          !sameScene(actor.location||oldWorld.location,oldWorld.location,oldWorld.useSceneIds!==false,oldWorld.locationRegistry||[])) continue;
+        spatialChanges.push({character_id:id,action:'move',location:clone(world.location),withPlayer:true});
+        spatialIds.add(id);
+      }
+    }
   }
   if(typeof output.world?.timeNote==='string')world.timeNote=output.world.timeNote.slice(0,300);
 
+  // A remote roster entry can move without being named. Only an actual encounter grants
+  // same-turn character edits, including when the player walks into its existing location.
+  for(const id of rosterIds){
+    const c=characterMap.get(id);
+    const move=spatialChanges.find(m=>m.character_id===id);
+    if(c && c.present!==false && sameScene(move?.location||c.location,world.location,world.useSceneIds!==false,world.locationRegistry||[]))
+      allowedStateUpdateIds.add(id);
+  }
+  const relationParticipants = new Set(participatingIds);
+  for (const id of arrivalIds) {
+    const actor = characterMap.get(id);
+    const move = spatialChanges.find(item=>item.character_id===id);
+    if (actor && actor.present!==false && sameScene(move?.location||actor.location,world.location,world.useSceneIds!==false,world.locationRegistry||[])) {
+      relationParticipants.add(id);
+    }
+  }
+  const temporaryKeys=new Set(['behavior','expression','expressionKey','psychology','pose','holdingItem','effects','scheduleExceptions','location']);
+  const variableKeys=new Set(['hairStyle','clothing','attitude','relationship','intimacy','socialIdentity','residentLocation','effects','sceneActivity']);
+  const provenanceByChange=new Map();
+  for(const change of proposed){
+    const characterId=String(change.id||'');
+    if(!characterMap.has(characterId)||!allowedStateUpdateIds.has(characterId)) continue;
+    change.temporary=turnFields({expression:change.expression,expressionKey:change.expressionKey,
+      ...change.profile,...change.temporary},temporaryKeys);
+    const face=change.temporary;
+    if (Object.hasOwn(face,'expression') || Object.hasOwn(face,'expressionKey')) {
+      const locks=effectiveCharacterFieldLocks(characterMap.get(characterId),intent.branch_id);
+      if (locks['temporary.expression']?.locked) {
+        delete face.expression;
+        delete face.expressionKey;
+      } else {
+        const description=describeExpression(face);
+        if (description) face.expression=description;
+        else if (face.expression) delete face.expression;
+        if (locks['temporary.expressionKey']?.locked) delete face.expressionKey;
+      }
+    }
+    delete change.profile;
+    const relationship=relationshipPatch(change,characterMap.get(characterId));
+    change.variable=turnFields(change.variable,variableKeys);
+    delete change.variable.relationship;
+    change.nextRelationship=relationship;
+    const changesPlayer = characterId === boundPlayerId;
+    if(changesPlayer && playerLocks.has('behavior')) delete change.temporary.behavior;
+    if(change.temporary.pose) {
+      change.temporary.pose=turnPose(change.temporary.pose,changesPlayer ? playerLocks : null);
+      if(!Object.keys(change.temporary.pose).length) delete change.temporary.pose;
+    }
+    for(const group of [change.variable,change.temporary]) {
+      for (const key of ['effects','scheduleExceptions']) {
+        if (!Array.isArray(group[key])) delete group[key];
+        else group[key]=group[key].filter(item=>item && typeof item==='object'&&!Array.isArray(item));
+      }
+    }
+    if(change.memoryAdditions!=null)change.memoryAdditions=memoryLines(change.memoryAdditions,4);
+    if(change.developmentAdditions!=null&&!Array.isArray(change.developmentAdditions))change.developmentAdditions=[];
+    if((change.developmentAdditions||[]).length>2)change.developmentAdditions=change.developmentAdditions.slice(0,2);
+    // Relationship numbers are merged independently from appearance and behavior below.
+    if (Object.hasOwn(change,'intimacyDelta')) delete change.variable.intimacy;
+    // A direct model patch sometimes identifies the partner by ID alone.
+    // Only resolve new rows; keep supplied names and all counts as written.
+    else if (Array.isArray(change.variable.intimacy?.partnerCounts)) {
+      const bound = String(world.player?.character_id || '');
+      for (const row of change.variable.intimacy.partnerCounts) {
+        if (!row || String(row.name || '').trim()) continue;
+        const supplied = [row.partnerId, row.partner_id, row.characterId, row.character_id, row.id]
+          .find(value => typeof value === 'string' && value.trim());
+        if (!supplied) continue;
+        const ref = resolveCharacterIdentifier(supplied);
+        const player = ref === 'player' && !characterMap.has(ref);
+        const id = player ? bound : ref;
+        if (id === characterId) continue;
+        const peer = characterMap.get(id);
+        const name = player && !bound ? world.player?.name
+          : id && (id === bound || relationParticipants.has(id)) ? peer?.fixed?.name || peer?.name : '';
+        if (typeof name === 'string' && name.trim()) row.name = name.trim();
+      }
+    }
+    optionalTurnValue(()=>prepareIntimacyDelta(change,characterMap.get(characterId),world,intent,relationParticipants,characterMap,resolveCharacterIdentifier));
+    if(Object.hasOwn(change.variable,'clothing')){
+      const clothingPatch=turnWardrobe(change.variable.clothing);
+      const char = characterMap.get(characterId);
+      const explicitLocks = effectiveCharacterFieldLocks(char, intent.branch_id);
+      const lockedLayers = Object.entries(explicitLocks)
+        .filter(([path, lock]) => lock && lock.locked && path.startsWith('variable.clothing.'))
+        .map(([path]) => path.slice('variable.clothing.'.length));
+      const { updatedClothing, changedLayers, lockedAttempts } = applyClothingLayerUpdate(
+        char.variable?.clothing || {},
+        clothingPatch,
+        lockedLayers
+      );
+      if (lockedAttempts?.length) {
+        intent.locked_clothing_attempts = intent.locked_clothing_attempts || [];
+        intent.locked_clothing_attempts.push({
+          character_id: characterId,
+          name: String(char.fixed?.name || char.name || '角色'),
+          attempts: lockedAttempts
+        });
+      }
+      const filteredPatch = {};
+      for (const layer of changedLayers) {
+        filteredPatch[layer] = updatedClothing[layer];
+      }
+      change.variable.clothing = filteredPatch;
+    }
+    const provenance=optionalTurnValue(()=>fieldProvenanceFor(change,intent));
+    if(!provenance) continue;
+    provenanceByChange.set(change,provenance);
+    changes.push(change);
+  }
   // A new arrival with no independent location belongs to the resulting scene.
   for(const c of enteringHere)c.location=clone(world.location);
   const playerClothing=turnWardrobe(player.clothing);
+  for (const layer of Object.keys(playerClothing)) if (playerLocks.has(`clothing.${layer}`)) delete playerClothing[layer];
   if(Object.keys(playerClothing).length)world.player.clothing={...world.player.clothing,...playerClothing};
   if(boundPlayerId){
-    const bound=characterMap.get(boundPlayerId);
+    const bound=boundPlayer;
     if(!bound)throw new HttpError(409,'player_binding_invalid','已绑定的玩家角色不在名册中；回合没有提交。');
-    const observationCursor={document_revision:intent.document_revision||null,chapter_index:Number(intent.source_range?.chapter_index??state.cursor?.chapter_index??0),offset:Number(intent.source_range?.end??state.cursor?.active_end??state.cursor?.next_offset??0),turn_id:intent.turn_id};
+    const observationCursor=committedTurnPoint(state,intent);
     const applied=applyCharacterStatePatch(bound,{...(Object.keys(playerPatch).length?{temporary:playerPatch}:{}),...(Object.keys(playerClothing).length?{variable:{clothing:playerClothing}}:{})},{knownFrom:observationCursor,branchId:intent.branch_id,observedRevisionId:intent.observed_revision_id,origin:'turn',certainty:'legacy_unverified'});
     if(!applied.valid)throw new HttpError(422,'player_binding_state_invalid','绑定角色的玩家状态补丁无效。');
     if(arrival){
@@ -1463,15 +1713,16 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
     character.variable=character.variable||{};
     const profile=change.profile||{};
     const temp={...profile,...(change.temporary||{})};
-    if(character.temporaryNpc && /^neutral$/i.test(String(temp.expression||'').trim()))temp.expression='神色平静';
     const variable={...(change.variable||{})};
     const provenance=provenanceByChange.get(change);
-    const observationCursor={document_revision:intent.document_revision||null,chapter_index:Number(intent.source_range?.chapter_index??state.cursor?.chapter_index??0),offset:Number(intent.source_range?.end??state.cursor?.active_end??state.cursor?.next_offset??0),turn_id:intent.turn_id};
+    const observationCursor=committedTurnPoint(state,intent);
     if(change.nextRelationship){
       character.variable.relationship=change.nextRelationship;
       appendCharacterObservation(character,{field:'variable.relationship',value:character.variable.relationship,certainty:'explicit',origin:'turn',evidence_refs:[`player_action:${intent.turn_id}`],known_from:observationCursor,effective_at:{...observationCursor,turn_id:intent.turn_id},branch_id:intent.branch_id,observed_revision_id:intent.observed_revision_id});
     }
-    if(Object.hasOwn(variable,'intimacy'))variable.intimacy={...(character.variable.intimacy||{}),...variable.intimacy};
+    if (Object.hasOwn(variable,'intimacy')) {
+      variable.intimacy = intimacyForPlay({ ...(character.variable.intimacy || {}), ...variable.intimacy });
+    }
     if(Object.hasOwn(variable,'clothing'))preserveLegacyClothingText(character,intent);
     if(temp.location!=null){
       const movement=spatialChanges.find(row=>row.character_id===character.id);
@@ -1497,13 +1748,13 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
 
     const additions=change.memoryAdditions||[];
     const existing=Array.isArray(character.variable.memories)?character.variable.memories:[];
-    for(const item of additions){
-      const text=typeof item==='string'?item:String(item?.text||'');
-      if(!text.trim()||Array.from(text).length>240)continue;
-      if(!existing.some((memory)=>String(memory?.text??memory)===text)){
-        const memory={id:randomUUID(),text,time:now(),turn_id:intent.turn_id,source_window:intent.window_id,known_from:observationCursor,effective_at:{...observationCursor,turn_id:intent.turn_id},branch_id:intent.branch_id};
+    const memoryPoint=observationCursor;
+    for(const text of additions){
+      if(Array.from(text).length>240)continue;
+      if(!existing.some((memory)=>String(memory?.text??memory).trim()===text)){
+        const memory={id:randomUUID(),text,time:now(),turn_id:intent.turn_id,source_window:intent.window_id,known_from:memoryPoint,effective_at:{...memoryPoint},branch_id:intent.branch_id};
         existing.push(memory);
-        appendCharacterObservation(character,{field:'variable.memories',item_id:memory.id,value:memory,certainty:'explicit',origin:'turn',evidence_refs:[`player_action:${intent.turn_id}`],known_from:observationCursor,effective_at:memory.effective_at,branch_id:intent.branch_id,observed_revision_id:intent.observed_revision_id});
+        appendCharacterObservation(character,{field:'variable.memories',item_id:memory.id,value:memory,certainty:'explicit',origin:'turn',evidence_refs:[`player_action:${intent.turn_id}`],known_from:memoryPoint,effective_at:memory.effective_at,branch_id:intent.branch_id,observed_revision_id:intent.observed_revision_id});
       }
     }
     character.variable.memories=existing;
@@ -1521,6 +1772,8 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
     const character=characterMap.get(String(movement.character_id));
     if(movement.action==='move'){
       character.location=clone(movement.location);
+      character.temporary ||= {};
+      character.temporary.location=clone(movement.location);
       character.sceneParticipation=sameScene(character.location,world.location,world.useSceneIds!==false,world.locationRegistry||[])
         ? {mode:'local'}
         : {mode:'none'};
@@ -1529,33 +1782,25 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
       if(character.temporaryNpc&&!character.temporaryNpc.pinned)character.present=false;
     }
   }
-  for(const id of arrivalIds){
-    const character=characterMap.get(id);
-    const arrived=character&&sameScene(character.location,world.location,world.useSceneIds!==false,world.locationRegistry||[]);
-    if(!arrived){
-      // 异地未相遇角色不应在当前场景发言，安全剔除其回复，避免画面穿帮与阻断用户提交
-      for(let index=validReplies.length-1;index>=0;index--){
-        if(String(validReplies[index].id)===id)validReplies.splice(index,1);
-      }
-    }
-  }
-  const nextTurn=(Number(world.turn)||0)+1;
-  for(const character of world.characters){
-    if(!isActiveTemporaryNpc(character)||character.temporaryNpc.pinned||Number(character.temporaryNpc.createdTurn)>=nextTurn)continue;
-    character.temporaryNpc.remainingTurns=Math.max(0,Number(character.temporaryNpc.remainingTurns)-1);
-    if(character.temporaryNpc.remainingTurns===0){character.temporaryNpc.status='expired';character.present=false;}
-  }
   const changesById=new Map(changes.map((change)=>[String(change.id),change]));
+  if(player.conditionChanges && !boundPlayerId)world.player.effects=applyConditionChanges(world.player.effects,player.conditionChanges);
   for(const character of world.characters){
     const previous=oldWorld.characters.find((item)=>String(item.id)===String(character.id));
-    if(!previous)continue;
     const patch=changesById.get(String(character.id))||{};
-    const fromLoc=previous.location||oldWorld.location;
+    const conditionChanges=character.id===boundPlayerId?{...patch.conditionChanges,...player.conditionChanges}:patch.conditionChanges;
+    if(!previous&&!conditionChanges)continue;
+    const fromLoc=previous?.location||oldWorld.location;
     const toLoc=character.location||world.location;
     character.temporary=character.temporary||{};
     character.variable=character.variable||{};
-    character.temporary.effects=applyEffectLifecycle(previous.temporary?.effects,patch.temporary?.effects||patch.profile?.effects||[],{fromLoc,toLoc,idFactory:()=>randomUUID()});
-    character.variable.effects=applyEffectLifecycle(previous.variable?.effects,patch.variable?.effects||[],{fromLoc,toLoc,idFactory:()=>randomUUID()});
+    const currentEffects=applyEffectLifecycle(previous?.temporary?.effects||character.temporary.effects,patch.temporary?.effects||[],{fromLoc,toLoc,idFactory:()=>randomUUID()});
+    character.temporary.effects=applyConditionChanges(currentEffects,conditionChanges);
+    for(const effect of character.temporary.effects){
+      if(!effect.condition||sameValue(currentEffects.find(row=>row.id===effect.id),effect))continue;
+      const knownFrom=committedTurnPoint(state,intent);
+      appendCharacterObservation(character,{field:'temporary.effects',item_id:effect.id,value:effect,certainty:'explicit',origin:'turn',evidence_refs:[`player_action:${intent.turn_id}`],known_from:knownFrom,effective_at:knownFrom,branch_id:intent.branch_id,observed_revision_id:intent.observed_revision_id});
+    }
+    character.variable.effects=applyEffectLifecycle(previous?.variable?.effects||character.variable.effects,patch.variable?.effects||[],{fromLoc,toLoc,idFactory:()=>randomUUID()});
   }
   const playerMoved=!sameScene(oldWorld.location,world.location,world.useSceneIds!==false,world.locationRegistry||[]);
   if(playerMoved){
@@ -1565,32 +1810,52 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
   world=updateSceneActivity(oldWorld,world,{characterChanges:changes});
   const scheduled=evaluatePresenceSchedule(world,spatialChanges.filter((item)=>item.action==='move').map((item)=>String(item.character_id)));
   world=scheduled.world;
+  for(const id of arrivalIds){
+    const character=world.characters.find(c=>String(c.id)===id);
+    const arrived=character&&character.present!==false&&sameScene(character.location,world.location,world.useSceneIds!==false,world.locationRegistry||[]);
+    if(!arrived){
+      // 异地未相遇角色不应在当前场景发言，安全剔除其回复，避免画面穿帮与阻断用户提交
+      for(let index=validReplies.length-1;index>=0;index--){
+        if(String(validReplies[index].id)===id)validReplies.splice(index,1);
+      }
+    }
+  }
   if(world.character_policy==='rumu-runtime-v2')synchronizeStoryLocations(world);
   const stamp=now();
   world.turn=(Number(world.turn)||0)+1;
+  settlePlayerSituation(oldWorld,world,output,spatialChanges,playerMoved,playerLocks);
   const actionStoryTime=snapshotStoryTime(oldWorld);
   const resultStoryTime=snapshotStoryTime(world);
   world.messages.push({id:randomUUID(),role:'user',type:'action',content:intent.action,turn_id:intent.turn_id,timestamp:stamp,story_time:actionStoryTime});
   const attemptIds=Array.isArray(attemptId)?attemptId:attemptId?[String(attemptId)]:[];
   world.messages.push({id:randomUUID(),role:'assistant',type:'narrative',content:narrative,turn_id:intent.turn_id,timestamp:stamp,story_time:resultStoryTime,...(usage?{usage,model,purpose:'story_turn',...(usage.provider?{provider:usage.provider}:{}),...(attemptIds.length?{attempt_id:attemptIds.at(-1)}:{})}: {})});
   for(const reply of validReplies){
-    const character=characterMap.get(String(reply.id));
+    const character=world.characters.find(item=>String(item.id)===String(reply.id));
+    if(isIncapacitated(character)&&isIncapacitated(oldWorld.characters.find(item=>String(item.id)===String(reply.id))))continue;
     const displayName = reply.displayName || String(character?.fixed?.name||character?.name||'路人');
     world.messages.push({id:randomUUID(),role:'assistant',type:'reply',character_id:String(reply.id),speaker_id:String(reply.id),display_name:displayName,content:reply.text,turn_id:intent.turn_id,timestamp:stamp,story_time:resultStoryTime});
   }
+  // Omitted means no change. Do not turn a suggestion or a rejected action
+  // containing a keyword into a permanent record of an entire conversation.
+  const worldAdditions = memoryLines(output.worldMemoryAdditions ?? output.world?.memoryAdditions, 8);
+  for (const text of worldAdditions) {
+    const value = Array.from(text).slice(0,1200).join('');
+    if (!Array.isArray(world.memories)) world.memories = memoryEntries(world.memories);
+    if (world.memories.some(item => String(item?.text ?? item).trim() === value)) continue;
+    world.memories.push({ id:randomUUID(), text:value, origin:'turn', turn_id:intent.turn_id,
+      branch_id:intent.branch_id, known_from:committedTurnPoint(state,intent) });
+  }
   if(intent.character_policy==='rumu-runtime-v2'){
-    const additions=Array.isArray(output.worldMemoryAdditions)?output.worldMemoryAdditions.filter((item)=>typeof item==='string'&&item.trim()).slice(0,8):[];
-    if(!additions.length&&/救|阻止|改变|杀|死亡|约定|承诺|带走|存活/u.test(intent.action))additions.push(`玩家行动：${intent.action}；实际结果：${narrative}`);
-    world.memories=Array.isArray(world.memories)?world.memories:[];
-    for(const text of additions){const value=Array.from(text.trim()).slice(0,1200).join('');if(!world.memories.some((item)=>(item.text||item)===value))world.memories.push({id:randomUUID(),text:value,origin:'turn',turn_id:intent.turn_id,branch_id:intent.branch_id,known_from:{chapter_index:intent.source_range.chapter_index,offset:intent.source_range.end,document_revision:intent.document_revision}});}
     for(const id of intent.refresh_character_ids||[]){const character=world.characters.find((item)=>String(item.id)===id);if(character)character.extra={...character.extra,chuanshu:{...character.extra?.chuanshu,last_dynamic_refresh_turn:world.turn}};}
   }
-  // A retired extra leaves the live cast. Earlier revisions and dialogue remain intact.
+  ageTemporaryNpcs(world,oldWorld,intent,validReplies);
+  // Earlier revisions and dialogue retain their original speaker.
   retireExtras(world);
   rememberPlaces(world,{previous:oldWorld,advance:true,output:arrival
     ? {...output,world:{...output.world,location:{path:world.location.path,description:arrival.description}}}
     : output,references:locationReferences});
   const stateChanges=summarizeCharacterChanges(oldWorld,world,intent);
+  if(!boundPlayerId&&!sameValue(oldWorld.player?.effects,world.player?.effects))stateChanges.push({character_id:'player',display_name:world.player?.name||'玩家',path:'player.effects',before:clone(oldWorld.player?.effects||[]),after:clone(world.player?.effects||[]),turn_id:intent.turn_id});
   if(stateChanges.length)world.messages.push({id:randomUUID(),role:'system',type:'state_changes',turn_id:intent.turn_id,timestamp:stamp,state_changes:stateChanges,content:`本轮角色状态变化 ${stateChanges.length} 项。`});
   if (intent.locked_clothing_attempts?.length) {
     const layerLabels = { underwear: '内衣', underpants: '内裤', top: '上装', bottom: '下装', outerwear: '外套', socks: '袜子', shoes: '鞋', other: '其他' };
@@ -1609,6 +1874,107 @@ function applyTurn(output,state,intent,usage=null,model='',attemptId='',prepared
   }
   if(attemptIds.length)world.messages.push({id:randomUUID(),role:'system',type:'turn_receipt',turn_id:intent.turn_id,timestamp:stamp,call_info:{attempt_ids:attemptIds}});
   return world;
+}
+
+function reportedSituation(output) {
+  return [output.playerSituation?.text,output.playerSituation,output.player?.situation]
+    .find(value=>typeof value==='string' && value.trim()!=='=')?.trim();
+}
+
+// Prefer the model's explicit list (including an empty one). If only the completed
+// situation is present, accept a named travelling party, never everyone at the venue.
+function arrivalParty(output, before, nameToId, destination) {
+  const explicit=output.playerSituation?.withPlayer ?? output.world?.withPlayer ?? output.player?.withPlayer;
+  if (explicit != null) return Array.isArray(explicit) ? explicit : [];
+  const text=reportedSituation(output);
+  if (!text || text===before.player?.situation || text.length>500) return [];
+  const playerName=before.characters.find(c=>c.id===before.player?.character_id)?.fixed?.name || before.player?.name || '';
+  const line=playerName && text.startsWith(playerName) ? text.slice(playerName.length) : text;
+  const party=/^(?:我|你|玩家)?(?:与|和|跟|带着|、)([^。；，？！]{1,100}?)(?:一起|一同|一块|共同)?(走出|走进|走到|出了|抵达|到达|来到|进入|站在|回到|同行|离开|在)/u.exec(line);
+  if (!party) return [];
+  if (party[2]==='在') {
+    const place=destination?.path?.at(-1);
+    if (!place || !line.slice(party[0].length).startsWith(place)) return [];
+  }
+  const names=party[1].split('、').flatMap(part=>nameToId.has(part.trim()) ? [part] : part.split(/[和与]/u));
+  const ids=names.map(name=>nameToId.get(name.trim()));
+  return ids.every(Boolean) ? ids : [];
+}
+
+// Changes to the scene or roster can invalidate a stale line when a model omits the field.
+// Do not infer travel from dialogue, a planned destination or a bystander's presence.
+function settlePlayerSituation(before, world, output, moves, playerMoved, locks) {
+  if (locks.has('situation')) return;
+  const prior = before.player?.situation || '';
+  const returned = reportedSituation(output);
+  if (typeof returned === 'string' && returned !== prior) {
+    world.player.situation = Array.from(returned).slice(0,500).join('');
+    return;
+  }
+  if (!prior) return;
+  const from = before.location?.path?.at(-1);
+  const destination = world.location?.path || [];
+  const leftPlace = playerMoved && from && prior.includes(from) && !destination.includes(from);
+  const together = [];
+  let parted = false;
+  for (const move of moves) {
+    const actor = before.characters.find(c=>String(c.id)===String(move.character_id));
+    const name = actor?.fixed?.name || actor?.name;
+    if (!name || !sameScene(actor.location || before.location, before.location, before.useSceneIds!==false, before.locationRegistry||[])) continue;
+    const same = move.action==='move' && sameScene(move.location,world.location,world.useSceneIds!==false,world.locationRegistry||[]);
+    if (same && playerMoved && (move.withPlayer===true || move.followPlayer===true)) together.push(name);
+    if (prior.includes(name) && (move.action==='none' || (move.action==='move' && !same))) parted=true;
+  }
+  if (!leftPlace && !parted && !together.length) return;
+  const bound=world.characters.find(c=>String(c.id)===String(world.player.character_id || ''));
+  const who=bound?.fixed?.name || world.player.name || '玩家';
+  world.player.situation = together.length
+    ? Array.from(who+'与'+together.join('、')+'同行'+(destination.length?'，已到'+destination.at(-1):'')+'。').slice(0,500).join('')
+    : '';
+}
+
+// A reminder for an upcoming change of period, never a programmatic cursor limit.
+// Only match at a sentence boundary with unfinished material before the shift.
+function nextSourcePeriod(source, action) {
+  if (/快进|跳过|转场|过夜|一觉|睡到|天亮|清晨|翌日|次日|第二天|隔天|日后|年后|(?:小时|天|日|周|个月|年)(?:以|之)?后/u.test(action)) return '';
+  const period = /[。！？\n”」』]\s*((?:翌日|次日|第二天|隔天|翌晨|次晨)(?:清晨|一早|早上|上午|中午|下午|晚上)?|[几数一二三四五六七八九十百\d]+(?:小时|天|日|周|个月|年)(?:以|之)?后)/u.exec(source);
+  if (!period) return null;
+  const prefix=Array.from(source.slice(0,period.index+1).trim());
+  return prefix.length>=6 ? {label:period[1],tail:prefix.slice(-14).join('')} : null;
+}
+
+function playerSituation(value) {
+  if (typeof value !== 'string' || Array.from(value).length > 500) {
+    throw new HttpError(400,'player_situation_invalid','玩家当前情境请填写 500 字以内的文字，留空即可清除。');
+  }
+  return value.trim();
+}
+
+// A checkpoint is a fork of the selected snapshot, including its recorded
+// knowledge. Rebind only items owned by that snapshot. Never copy anything
+// from a later head or from a different, unrelated branch.
+function bindSnapshotBranch(snapshot, branch) {
+  const previous = snapshot.branch_id;
+  snapshot.branch_id = branch;
+  if (!previous || previous === branch) return;
+  const rebind = row => {
+    if (row?.branch_id === previous) row.branch_id = branch;
+  };
+  const items = list => Array.isArray(list) ? list : [];
+  for (const memory of Object.values(snapshot.world?.memories || {})) rebind(memory);
+  for (const c of items(snapshot.world?.characters)) {
+    for (const item of items(c.variable?.memories)) rebind(item);
+    for (const item of items(c.variable?.development)) rebind(item);
+    for (const group of [c.character_state, c.extra?.chuanshu?.character_state]) {
+      for (const observation of items(group?.observations)) {
+        if (observation?.branch_id !== previous) continue;
+        rebind(observation);
+        if (observation.field === 'variable.memories' || observation.field === 'variable.development') {
+          rebind(observation.value);
+        }
+      }
+    }
+  }
 }
 
 export class StoryService {
@@ -1638,6 +2004,12 @@ export class StoryService {
     const sessionId=randomUUID();
     const branchId='main';
     const {chapter}=await this.#documentChapter(ownerId,document.id,document.source_revision,startIndex);
+    const advanceMode = (payload.advance_mode ?? payload.advance_policy ?? (payload.step_mode==='codepoints'?'codepoints':'auto'));
+    if (!['auto','codepoints'].includes(advanceMode)) throw new HttpError(400,'advance_policy_invalid','新故事请选择按步长或按码点推进。');
+    const modelWindow = Number(payload.model_source_window_chars ?? DEFAULT_MODEL_SOURCE_WINDOW_CHARS);
+    if (!Number.isSafeInteger(modelWindow) || modelWindow<50 || modelWindow>20000) {
+      throw new HttpError(400,'model_source_window_size_invalid','模型原文窗口必须在 50 到 20,000 个码点之间。');
+    }
     const stepMode = payload.step_mode === 'paragraphs' ? 'paragraphs' : 'chars';
     const advanceParagraphs = Math.max(1, Math.min(50, Math.trunc(Number(payload.advance_paragraphs) || 1)));
     const sourceWindowChars = Number(payload.source_window_chars ?? payload.advance_chars ?? DEFAULT_SOURCE_WINDOW_CHARS);
@@ -1655,7 +2027,10 @@ export class StoryService {
     }
     const resolvedInitialLoc = rawLoc ? (typeof rawLoc === 'string' ? { path: [rawLoc.trim()] } : rawLoc) : { path: defaultLocationPath };
     const playerLocation = resolvedInitialLoc?.path?.length ? resolvedInitialLoc : { path: defaultLocationPath };
-    const player={id:String(payload.player?.id||'player'),name:String(payload.player?.name||'玩家').slice(0,120),role:String(payload.player?.role||'').slice(0,500),background:String(payload.player?.background||'').slice(0,2000),behavior:'',pose:{upper:'',lower:''},location:clone(playerLocation),character_id:null};
+    const player={id:String(payload.player?.id||'player'),name:String(payload.player?.name||'玩家').slice(0,120),role:String(payload.player?.role||'').slice(0,500),background:String(payload.player?.background||'').slice(0,2000),behavior:'',pose:{upper:'',lower:'',...turnPose(payload.player?.pose)},location:clone(playerLocation),character_id:null};
+    const initialClothing=turnWardrobe(payload.player?.clothing);
+    if(Object.keys(initialClothing).length)player.clothing=initialClothing;
+    if (Object.hasOwn(payload.player || {},'situation')) player.situation=playerSituation(payload.player.situation);
     const pinnedArtifacts={};
     const characters=[];
     if(Array.isArray(payload.artifact_ids)&&payload.artifact_ids.length){
@@ -1710,6 +2085,7 @@ export class StoryService {
       elapsed_minutes:0,timeNote:'',known_character_ids:knownCharacterIds,
       scene:{id:`scene_${randomUUID()}`,title:openingWindow.scene_label||chapter.title,summary:'',goal:'',tension:'',phase:'active',source_scene_id:openingWindow.scene_id},roleplaySceneHistory:[]
     };
+    if (Object.hasOwn(world, 'textStyle')) world.textStyle = await normalizeStoryStyle(this.db, ownerId, world.textStyle);
     world.locationRegistry=normalizeStoryLocationRegistry(world.locationRegistry);
     canonicalizeStoryLocationReferences(world);
     if(!validateLocationRegistry(world.locationRegistry).valid)throw new HttpError(422,'location_registry_invalid','初始地点库无效，不能创建故事。');
@@ -1721,7 +2097,7 @@ export class StoryService {
     const state={
       web_schema_version:1,session_id:sessionId,workspace_id:workspace.id,document_id:document.id,source_binding:{document_id:document.id,source_version_id:sourceVersion.id,document_revision:document.source_revision,original_blob_hash:sourceVersion.original_blob_hash,normalizer_version:document.normalizer_version},
       cursor:{chapter_index:startIndex,chapter_title:chapter.title,next_offset:0,chapter_end:false,opening_window:openingWindow,last_consumed_window:null,active_window:openingWindow},
-      segment_navigation:{chapters:{},anchor:{chapter_id:chapter.id,source_revision:document.source_revision,branch_id:branchId,chapter_entry_elapsed:0,segment_entry_elapsed:0,current_segment_id:null},triggered:[],receipts:[]},branch_id:branchId,artifact_pins:pinnedArtifacts,settings:{advance_mode:'auto',step_mode:stepMode,advance_chars:sourceWindowChars,advance_paragraphs:advanceParagraphs,context_budget_tokens:24000,history_turns:5,max_output_tokens:0},settings_revision:1,generation_epoch:0,turn_navigation:{version:1,active_turn_id:null,active_turn_revision_id:null},world
+      segment_navigation:{chapters:{},anchor:{chapter_id:chapter.id,source_revision:document.source_revision,branch_id:branchId,chapter_entry_elapsed:0,segment_entry_elapsed:0,current_segment_id:null},triggered:[],receipts:[]},branch_id:branchId,artifact_pins:pinnedArtifacts,settings:{thinking_effort:storyEffort(payload.thinking_effort),advance_mode:advanceMode,model_source_window_chars:modelWindow,step_mode:stepMode,advance_chars:sourceWindowChars,advance_paragraphs:advanceParagraphs,context_budget_tokens:24000,history_turns:5,max_output_tokens:0},settings_revision:1,generation_epoch:0,turn_navigation:{version:1,active_turn_id:null,active_turn_revision_id:null},world
     };
     const revisionId=randomUUID();
     const roleGuards=await this.#appendWorkspaceRoles(ownerId,workspace.id,document.id,world,payload.workspace_roles,branchId,revisionId);
@@ -1797,12 +2173,72 @@ export class StoryService {
     }
   }
 
+  // Pre-fix turns stamped memories with the end of the model window. Resolve
+  // those items against the original committed revision. Read-only, per owner
+  // and save, and never taken from a client-supplied cursor or a draft.
+  #committedPoints = new Map();
+
+  async #legacyMemoryPoints(ownerId, sessionId, state) {
+    const { world, cursor, branch_id: branch } = state;
+    const chapter = cursor?.chapter_index, document = state.source_binding?.document_revision;
+    const current = cursor?.next_offset;
+    if (!document || !branch || !Number.isSafeInteger(current)) return null;
+    const byTurn = new Map();
+    const collect = (memories, personal) => {
+      if (!Array.isArray(memories)) return;
+      for (const m of memories) {
+        const point = m?.known_from;
+        if (!point || point.basis || point.source_offset != null || !m.id || !m.turn_id ||
+            m.branch_id !== branch || point.document_revision !== document ||
+            point.chapter_index !== chapter || !Number.isSafeInteger(point.offset) || point.offset <= current) continue;
+        if (personal ? (m.source || !m.source_window || point.turn_id !== m.turn_id) : m.origin !== 'turn') continue;
+        if (!byTurn.has(m.turn_id)) byTurn.set(m.turn_id, []);
+        byTurn.get(m.turn_id).push(m);
+      }
+    };
+    collect(memoryEntries(world.memories), false);
+    for (const c of world.characters || []) collect(c.variable?.memories, true);
+    if (!byTurn.size) return null;
+    const recorded = new Set((world.messages || []).filter(row => row?.type === 'narrative').map(row => row.turn_id));
+    const turns = [...byTurn.keys()].filter(turn => recorded.has(turn));
+    const key = turn => JSON.stringify([ownerId, sessionId, turn]);
+    const missing = turns.filter(turn => !this.#committedPoints.has(key(turn)));
+    const points = new Map(turns.map(turn => [turn, this.#committedPoints.get(key(turn))]));
+    if (missing.length) {
+      const rows = await this.db.all(`SELECT t.turn_id, json_extract(r.state_json, '$.cursor.chapter_index') AS chapter,
+        json_extract(r.state_json, '$.cursor.next_offset') AS pos,
+        json_extract(r.state_json, '$.source_binding.document_revision') AS doc
+        FROM turn_receipts t JOIN session_revisions r ON r.id=t.revision_id AND r.session_id=t.session_id
+        WHERE t.owner_id=? AND t.session_id=? AND t.status='committed' AND r.kind IN ('turn_advance','turn_stay')
+          AND t.turn_id IN (SELECT value FROM json_each(?))`, [ownerId, sessionId, JSON.stringify(missing)]);
+      for (const row of rows) {
+        points.set(row.turn_id, row);
+        if (this.#committedPoints.size >= 1024) this.#committedPoints.delete(this.#committedPoints.keys().next().value);
+        this.#committedPoints.set(key(row.turn_id), row);
+      }
+    }
+    const items = Object.create(null);
+    for (const [turn, point] of points) {
+      if (!point || point.chapter !== chapter || point.doc !== document ||
+          !Number.isSafeInteger(point.pos) || point.pos < 0 || point.pos > current) continue;
+      for (const memory of byTurn.get(turn)) {
+        items[memory.id] = [turn, memory.known_from.offset, point.pos];
+      }
+    }
+    return Object.keys(items).length ? { branch, document, chapter, items } : null;
+  }
+
   async get(ownerId,id) {
     const session=await this.db.get('SELECT * FROM sessions WHERE id=? AND owner_id=? AND deleted_at IS NULL',[id,ownerId]);
     if(!session)throw new HttpError(404,'story_not_found','故事不存在。');
     const row=await this.db.get('SELECT * FROM session_revisions WHERE id=?',[session.current_revision_id]);
     const state=JSON.parse(row.state_json);
     const derivedScopes = await this.getDerivedMemoryScopes(session.id, session.current_branch_id, state.world?.memoryConfig);
+    // Leave the cache available for undo, but never expose deleted instances.
+    const currentIds = new Set((state.world?.characters || []).map(actor => String(actor.id)));
+    for (const key of Object.keys(derivedScopes)) {
+      if (/^(?:character|personal):/.test(key) && !currentIds.has(key.slice(key.indexOf(':') + 1))) delete derivedScopes[key];
+    }
     if (Object.keys(derivedScopes).length) {
       state.world.memoryCompression = {
         version: 1,
@@ -1812,7 +2248,20 @@ export class StoryService {
         }
       };
     }
-    return this.#project(session,{...state,revision:row.revision,revision_id:row.id,state_hash:row.canonical_hash});
+    delete state.transfer_peer_revision_id;
+    const story=this.#project(session,{...state,revision:row.revision,revision_id:row.id,state_hash:row.canonical_hash});
+    const legacyPoints = await this.#legacyMemoryPoints(ownerId,id,state);
+    if (legacyPoints) story.legacy_memory_points = legacyPoints;
+    try {
+      story.undo_action = undoAction(await logicalUndoHead(this.db,ownerId,session,row));
+    } catch (error) {
+      // Old imports without a navigation receipt must still open.
+      if (error.code !== 'legacy_history_ambiguous') throw error;
+    }
+    if (row.kind==='undo_turn' || row.kind==='redo_turn') {
+      story.can_redo_turn=Boolean((await turnRedoTarget(this.db,ownerId,session,row.kind))?.logical_id);
+    }
+    return story;
   }
 
   async getSummary(ownerId,id) {
@@ -1834,11 +2283,18 @@ export class StoryService {
     const allMessages = Array.isArray(story.state.world?.messages) ? story.state.world.messages : [];
     const source = allMessages.filter((message) => message?.type !== 'assistant_prompt' && message?.type !== 'assistant_response');
     const turns = projectStoryTurns(source).filter((turn) => turn.action || turn.narrative || turn.replies.length || turn.notices.length || turn.usage.length);
+    const indicesByTurn=new Map();
+    for(const [index,message] of source.entries()){
+      const id=storyMessageTurnId(message);
+      if(!id)continue;
+      if(!indicesByTurn.has(id))indicesByTurn.set(id,[]);
+      indicesByTurn.get(id).push(index);
+    }
     const descriptors = turns.map((turn) => {
       const indices = turn.turn_id
-        ? source.flatMap((message,index) => storyMessageTurnId(message) === turn.turn_id ? [index] : [])
+        ? indicesByTurn.get(turn.turn_id)||[]
         : [Number(turn.legacy_index)];
-      const startIndex = indices.length ? Math.min(...indices) : -1;
+      const startIndex = indices[0]??-1;
       const messages = indices.filter((index) => index >= 0 && STORY_TRANSCRIPT_TYPES.has(String(source[index]?.type || '')))
         .map((index) => ({ ...source[index], message_index: index }));
       return { turn_id: turn.turn_id, start_index: startIndex, messages };
@@ -2008,7 +2464,10 @@ export class StoryService {
   }
 
   #project(session,state) {
-    return {id:session.id,workspace_id:session.workspace_id,document_id:session.document_id,status:session.status,current_revision_id:session.current_revision_id,current_branch_id:session.current_branch_id,revision:state.revision,revision_id:state.revision_id,state_hash:state.state_hash,updated_at:session.updated_at,state};
+    const legacy = session.legacy_memory_points;
+    const includeLegacy = legacy && legacy.branch === session.current_branch_id && legacy.chapter === state.cursor?.chapter_index;
+    return {id:session.id,workspace_id:session.workspace_id,document_id:state.source_binding?.document_id||session.document_id,status:session.status,current_revision_id:session.current_revision_id,current_branch_id:session.current_branch_id,revision:state.revision,revision_id:state.revision_id,state_hash:state.state_hash,updated_at:session.updated_at,state,
+      ...(includeLegacy ? { legacy_memory_points: legacy } : {})};
   }
 
   async queueTurn(ownerId,sessionId,payload) {
@@ -2020,8 +2479,10 @@ export class StoryService {
     if(!action||action.length>10000)throw new HttpError(400,'action_invalid','行动不能为空且不能超过 10000 个字符。');
     const turnId=String(payload.turn_id||'').trim();
     if(!turnId||turnId.length>160)throw new HttpError(400,'turn_id_invalid','turn_id 无效。');
-    const requestedPolicy = payload.advance_policy == null ? (payload.advance === false ? 'stay' : 'advance') : String(payload.advance_policy);
-    if (!['auto', 'advance', 'stay'].includes(requestedPolicy)) throw new HttpError(400, 'advance_policy_invalid', '原文推进策略必须是 auto、advance 或 stay。');
+    const requestedPolicy = payload.advance_policy == null
+      ? (payload.advance === false ? 'stay' : payload.advance == null && state.settings?.advance_mode==='codepoints' ? 'codepoints' : 'advance')
+      : String(payload.advance_policy);
+    if (!['auto', 'advance', 'stay', 'codepoints'].includes(requestedPolicy)) throw new HttpError(400, 'advance_policy_invalid', '原文推进策略必须是 auto、advance、stay 或 codepoints。');
     const advance = requestedPolicy === 'advance';
     const sourceHint=payload.source_hint===true;
     const existingReceipt=await this.db.get('SELECT * FROM turn_receipts WHERE owner_id=? AND session_id=? AND turn_id=?',[ownerId,sessionId,turnId]);
@@ -2038,8 +2499,9 @@ export class StoryService {
     if(!window?.text)throw new HttpError(422,'source_window_empty','当前原文窗口为空。');
     const profile=await this.db.get('SELECT chat_connection_id FROM workspace_ai_profiles WHERE workspace_id=?',[story.workspace_id]);
     const connection=await this.connections.snapshot(ownerId,profile?.chat_connection_id||'','chat');
-    const request={instruction_version:(await readStoryInstructions()).version,prompt_snapshot:await this.provider.snapshotPrompts?.(ownerId)||null,session_id:sessionId,turn_id:turnId,action,advance,source_hint:sourceHint,advance_policy:requestedPolicy,window_id:window.window_id,base_revision:base,branch_id:story.current_branch_id,generation_epoch:state.generation_epoch,document_revision:state.source_binding.document_revision,connection_snapshot:connection,workspace_id:story.workspace_id,prompt_version:ROLEPLAY_PROMPT_VERSION,text_state_version:CHARACTER_TEXT_STATE_VERSION};
-    const actionHash=sha256(canonicalJson({session_id:sessionId,branch_id:request.branch_id,base_revision:base,action,source_hint:sourceHint,advance_policy:requestedPolicy,window_id:window.window_id,connection_id:connection.id,connection_revision:connection.revision,instruction_version:request.instruction_version,prompt_version:request.prompt_version,text_state_version:request.text_state_version}));
+    const textStyle = await freezeStoryStyle(this.db,ownerId,state.world.textStyle);
+    const request={thinking_effort:storyEffort(state.settings?.thinking_effort),...(textStyle ? {style_prompt:textStyle} : {}),instruction_version:(await readStoryInstructions()).version,prompt_snapshot:await this.provider.snapshotPrompts?.(ownerId)||null,session_id:sessionId,turn_id:turnId,action,advance,source_hint:sourceHint,advance_policy:requestedPolicy,window_id:window.window_id,base_revision:base,branch_id:story.current_branch_id,generation_epoch:state.generation_epoch,document_revision:state.source_binding.document_revision,connection_snapshot:connection,workspace_id:story.workspace_id,prompt_version:ROLEPLAY_PROMPT_VERSION,text_state_version:CHARACTER_TEXT_STATE_VERSION};
+    const actionHash=sha256(canonicalJson({session_id:sessionId,branch_id:request.branch_id,base_revision:base,action,source_hint:sourceHint,thinking_effort:request.thinking_effort,advance_policy:requestedPolicy,window_id:window.window_id,connection_id:connection.id,connection_revision:connection.revision,instruction_version:request.instruction_version,prompt_version:request.prompt_version,text_state_version:request.text_state_version}));
     const job=await this.jobs.enqueue(ownerId,'story_turn',`story:${sessionId}`,turnId,request,({id,stamp})=>{
       const receipt={receipt_id:randomUUID(),session_id:sessionId,turn_id:turnId,status:'queued',job_id:id,request_hash:actionHash,updated_at:stamp};
       return [{sql:`INSERT OR IGNORE INTO turn_receipts(owner_id,session_id,turn_id,request_hash,status,job_id,receipt_json,created_at,updated_at)
@@ -2056,25 +2518,95 @@ export class StoryService {
     return state.cursor.last_consumed_window||state.cursor.opening_window;
   }
 
+  async #followingSource(ownerId,story,index) {
+    const revision=story.state.source_binding.document_revision;
+    const row=await this.db.get('SELECT chapter_index FROM chapters WHERE document_id=? AND source_revision=? AND chapter_index>? AND codepoint_length>0 ORDER BY chapter_index LIMIT 1',[story.document_id,revision,index]);
+    if(!row)return null;
+    const {chapter,document}=await this.#documentChapter(ownerId,story.document_id,revision,row.chapter_index);
+    return {chapter,document:{...document,source_revision:revision,normalizer_version:story.state.source_binding.normalizer_version||document.normalizer_version}};
+  }
+
+  #enterSourceChapter(state,story,source,offset=0) {
+    const {chapter,document}=source;
+    const opening=createWindow(chapter,document,0,state.settings);
+    const active=offset?createWindow(chapter,document,offset,state.settings):opening;
+    state.cursor={chapter_index:chapter.chapter_index,chapter_title:chapter.title,next_offset:offset,chapter_end:!active,
+      opening_window:opening,active_window:active,last_consumed_window:offset?buildSourceWindow({chapter,document,start:0,exactEnd:offset}):null};
+    const elapsed=Number(state.world.elapsed_minutes)||0;
+    state.segment_navigation={...(state.segment_navigation||{}),anchor:{chapter_id:chapter.id,source_revision:state.source_binding.document_revision,branch_id:story.current_branch_id,chapter_entry_elapsed:elapsed,segment_entry_elapsed:elapsed,current_segment_id:null}};
+  }
+
+  async sourceContext(ownerId,story,policy='auto',{window=this.#windowFor(story.state,false),chapter,document,authorView=false,resumed=false}={}) {
+    const limit = Number(story.state.settings?.model_source_window_chars) || DEFAULT_MODEL_SOURCE_WINDOW_CHARS;
+    const advanced = policy==='codepoints';
+    if(advanced && authorView && story.state.cursor.chapter_end){
+      const following=await this.#followingSource(ownerId,story,story.state.cursor.chapter_index);
+      if(following){
+        ({chapter,document}=following);
+        window=createWindow(chapter,document,0,story.state.settings);
+      }
+    }
+    const range = window?.consumption_range;
+    if (range && (advanced || range.end-range.start>limit)) {
+      if (!chapter || !document) ({chapter,document}=await this.#documentChapter(ownerId,story.document_id,story.state.source_binding.document_revision,range.chapter_index));
+      const chapterEnd = Array.from(chapter.text).length;
+      const limitEnd = Math.min(chapterEnd,range.start+limit);
+      const end = advanced ? limitEnd : Math.min(range.end,limitEnd);
+      if (end!==range.end) window=buildSourceWindow({
+        chapter,document:{...document,source_revision:range.document_revision,normalizer_version:range.normalizer_version},start:range.start,exactEnd:end
+      });
+      if(advanced && end===chapterEnd && !story.state.cursor.chapter_end && !resumed){
+        const remaining=limit-(end-range.start);
+        if(remaining>0){
+          const following=await this.#followingSource(ownerId,story,range.chapter_index);
+          if(following){
+            const continuation=buildSourceWindow({...following,start:0,exactEnd:Math.min(remaining,following.chapter.codepoint_length)});
+            return {window,lookahead:[],continuation,following};
+          }
+        }
+      }
+    }
+    if (advanced || !window || !this.prefetch?.lookaheadForTurn) return {window,lookahead:[]};
+    const current = window.consumption_range;
+    const options = {authorView,maxChars:Math.max(0,limit-(current.end-current.start))};
+    const lookahead = await this.prefetch.lookaheadForTurn(ownerId,story,window,Number(story.state.settings.lookahead_rounds??2),options);
+    return {window,lookahead};
+  }
+
   async executeTurn(job) {
     const executionStartedAt=Date.now();
     const request=job.request;
     const story=await this.get(job.owner_id,request.session_id);
     const state=story.state;
     if(state.revision!==request.base_revision||story.current_branch_id!==request.branch_id||state.generation_epoch!==request.generation_epoch)throw new HttpError(409,'story_revision_conflict','故事在模型请求前已更新；原行动保留为失败任务。');
-    const {document,chapter}=await this.#documentChapter(job.owner_id,request.session_id?story.document_id:'',state.source_binding.document_revision,state.cursor.chapter_index);
+    let {document,chapter}=await this.#documentChapter(job.owner_id,request.session_id?story.document_id:'',state.source_binding.document_revision,state.cursor.chapter_index);
     const advancePolicy = request.advance_policy || (request.advance === false ? 'stay' : 'advance');
     let window=this.#windowFor(state,advancePolicy!=='stay');
     if(!window||!window.text)throw new HttpError(422,'source_window_empty','当前原文窗口为空。');
     if(request.window_id&&request.window_id!==window.window_id)throw new HttpError(409,'story_window_conflict','当前原文窗口已改变；回合未提交。');
+    let resumed=false;
+    if(advancePolicy==='codepoints' && state.cursor.chapter_end){
+      const following=await this.#followingSource(job.owner_id,story,state.cursor.chapter_index);
+      if(following){
+        ({chapter,document}=following);
+        this.#enterSourceChapter(state,story,following);
+        window=state.cursor.active_window;
+        resumed=true;
+      }
+    }
     window=clone(window);
     for (const key of ['author_overview','actor_overview','chapter_route','sentence_cards','character_candidates','facts','events']) delete window[key];
-    const lookaheadWindows=typeof this.prefetch?.lookaheadForTurn==='function'
-      ?await this.prefetch.lookaheadForTurn(job.owner_id,story,window,Number(state.settings.lookahead_rounds??2)):[];
+    const sourceContext=await this.sourceContext(job.owner_id,story,advancePolicy,{window,chapter,document,resumed});
+    window=sourceContext.window;
+    const lookaheadWindows=sourceContext.lookahead;
     const sourceRange=window.consumption_range;
     const targetRevisionId=randomUUID();
     const intent={turn_id:request.turn_id,session_id:request.session_id,branch_id:request.branch_id,base_revision:request.base_revision,base_revision_id:story.current_revision_id,observed_revision_id:targetRevisionId,document_revision:state.source_binding.document_revision,advance:advancePolicy==='advance',advance_policy:advancePolicy,action:request.action,window_id:window.window_id,source_range:sourceRange,source_text:window.text,lookahead_windows:lookaheadWindows,source_scene:{id:window.scene_id||window.window_id,label:window.scene_label||state.cursor.chapter_title},generation_epoch:request.generation_epoch,connection_revision:request.connection_snapshot.revision};
-    const activeCursor={chapter_index:sourceRange.chapter_index,active_end:sourceRange.end};
+    const continuation=sourceContext.continuation;
+    intent.followSource=advancePolicy==='codepoints' && /^(?:请|再)?(?:继续|快进|接着|往下)(?:继续|快进|推进|剧情|故事|发展|演|写|下去|一下|往下|走|吧|[。，！!…\s])*$/u.test(request.action.trim());
+    intent.followingText=continuation?.text||'';
+    intent.continuation_length=continuation?.consumption_range.end || 0;
+    const activeCursor=storyMemoryCursor(story, {chapter_index:sourceRange.chapter_index,active_end:sourceRange.end});
     const runtimePolicy=state.world.character_policy==='rumu-runtime-v2'||(state.world.characters||[]).some((c)=>c?.extra?.chuanshu?.instance_active||c?.extra?.chuanshu?.profile_prepared);
     if(runtimePolicy)synchronizeStoryLocations(state.world);
     intent.character_policy=runtimePolicy?'rumu-runtime-v2':state.world.character_policy;
@@ -2086,60 +2618,169 @@ export class StoryService {
     let visible=cast.map((character)=>{
       const sameLocation=sameScene(character.location||state.world.location,state.world.location,state.world.useSceneIds!==false,state.world.locationRegistry);
       if(runtimePolicy){
-        const view=clone(character);const historical=projectCharacterAtSource(character,{...activeCursor,document_revision:state.source_binding.document_revision},{audience:'story_reader',requireKnown:false,sourceRevision:state.source_binding.document_revision,branchId:story.current_branch_id});view.variable={...view.variable,memories:historical?.variable?.memories||[],development:historical?.variable?.development||[]};view.context_mode=selection.fullIds.includes(String(character.id))||sameLocation?'full':'silhouette';return view;
+        const view=clone(character);const historical=projectCharacterAtSource(character,{...activeCursor,document_revision:state.source_binding.document_revision},{audience:'story_reader',requireKnown:false,sourceRevision:state.source_binding.document_revision,branchId:story.current_branch_id});view.variable={...view.variable,memories:historical?.variable?.memories||[],development:historical?.variable?.development||[]};view.context_mode=selection.fullIds.includes(String(character.id))||sameLocation||temporaryInContact(character,state.world)?'full':'silhouette';return view;
       }
       return projectCharacterAtSource(character,{...activeCursor,document_revision:state.source_binding.document_revision},{audience:'actor',sourceText:window.text+'\n'+request.action,knownCharacterIds:state.world.known_character_ids||[],sourceRevision:state.source_binding.document_revision,branchId:story.current_branch_id,sameScene:sameLocation});
     }).filter(Boolean);
     const participants=visible.filter((character)=>runtimePolicy
-      ? character.present!==false&&sameScene(character.location,state.world.location,state.world.useSceneIds!==false,state.world.locationRegistry)
+      ? character.temporaryNpc&&!character.temporaryNpc.pinned ? temporaryInContact(character,state.world)
+        : character.present!==false&&sameScene(character.location,state.world.location,state.world.useSceneIds!==false,state.world.locationRegistry)
       :actorEligible({present:character.present,location:character.location,sceneParticipation:character.sceneParticipation,enabled:!character.temporaryNpc||character.temporaryNpc.status==='active',sameScene:sameScene(character.location||state.world.location,state.world.location,state.world.useSceneIds!==false,state.world.locationRegistry)}));
     intent.known_character_ids=runtimePolicy?cast.map((character)=>String(character.id)):visible.map((character)=>character.id);
     intent.participating_character_ids=participants.map((character)=>String(character.id)).filter((id)=>id!==String(state.world.player?.character_id||''));
     intent.arrival_character_ids=runtimePolicy?visible.filter((character)=>character.context_mode==='full'&&character.present!==false&&!intent.participating_character_ids.includes(String(character.id))&&String(character.id)!==String(state.world.player?.character_id||'')).map((character)=>String(character.id)):[];
+    const remoteRoster=runtimePolicy?visible.filter(c=>c.context_mode==='silhouette'&&c.present!==false):[];
+    for(const c of remoteRoster)c.schedule_exception=Boolean(activeScheduleException(c,state.world.time));
+    intent.roster_arrival_ids=remoteRoster.map(c=>String(c.id));
     const refreshInterval=Math.max(1,Number(state.world.character_refresh_interval)||12);
     const periodicRefresh=runtimePolicy&&((Number(state.world.turn)||0)+1)%refreshInterval===0?visible.filter((character)=>character.id!==String(state.world.player?.character_id||'')).map((character)=>String(character.id)):[];
     intent.refresh_character_ids=runtimePolicy?periodicRefresh:[];
     intent.allowed_state_update_ids=[...new Set([...intent.participating_character_ids,...intent.arrival_character_ids,...intent.refresh_character_ids])];
     intent.visible_character_ids=intent.allowed_state_update_ids;
-    for(const character of visible){character.can_reply=intent.participating_character_ids.includes(String(character.id));character.can_reply_on_arrival=intent.arrival_character_ids.includes(String(character.id));}
+    for(const character of visible){character.can_reply=!isIncapacitated(character)&&intent.participating_character_ids.includes(String(character.id));character.can_reply_on_arrival=!isIncapacitated(character)&&intent.arrival_character_ids.includes(String(character.id));}
     const visibleEvents=eligibleEventsForTurn(state.world.events,activeCursor);
     intent.visible_event_ids=visibleEvents.map((event)=>String(event.id||event.event_id||''));
-    const historyLimit=Math.max(0,Math.min(30,Number(state.settings.history_turns??5)))*2;
-    const historyMessages=(state.world.messages||[]).filter((message)=>!['assistant_prompt','assistant_response'].includes(message.type));
-    const recent=(historyLimit===0?[]:historyMessages.slice(-historyLimit)).map((message)=>({role:message.role,content:message.content}));
+    const recent=dialogueHistory(state.world.messages||[],state.settings.history_turns??5);
     const contextBudget=Math.max(8000,Math.min(400000,Number(state.settings.context_budget_tokens||24000)*3));
-    const built=buildStoryContext({world:state.world,cursor:{...activeCursor,active_window:window},action:request.action,sourceText:window.text,recentHistory:recent,visibleCharacters:visible,visibleEvents,budgetChars:contextBudget});
+    const built=buildStoryContext({world:state.world,cursor:{...activeCursor,active_window:window},action:request.action,sourceText:window.text,recentHistory:recent,visibleCharacters:visible,visibleEvents,budgetChars:contextBudget,numberPossibilities:true});
     const contextJson=built.serialized;
+    const calendar=runtimePolicy?getCalendarInfo(state.world.time,state.world.calendar):null;
     const strategy=normalizeGenerationStrategy(state.world.generationStrategy);
-    const fidelityGuidance={strict:'只陈述当前原文、已提交世界或玩家本轮行动明确支持的事实。禁止补充未提供的光线、风、天气、室内状态、声音、触感、物件状态、人物动作或心理推断；没有依据的内容直接省略。角色可以表达不确定，但不得编造新线索。',balanced:'优先贴合当前原文；只允许少量不改变既有事实的动作衔接和中性环境补全，不增加新人物、线索或过去经历。',branching:'允许玩家明确行动造成分支和新结果，但不能引用未提供的后文事实；新增线索和人物仍须按当前策略提供依据。'}[strategy.source_fidelity];
+    const stylePrompt = request.style_prompt || '';
+    const sourceDetail = stylePrompt ? '详略遵循本档偏好，' : '原作冷叙、调侃或留白的地方保持分寸，原作一笔带过的就收住，';
+    const fidelityGuidance={strict:'只陈述当前原文、已提交世界或玩家本轮行动明确支持的事实。禁止补充未提供的光线、风、天气、室内状态、声音、'+(stylePrompt ? '接触行为' : '触感')+'、物件状态、人物动作或心理推断；没有依据的内容直接省略。角色可以表达不确定，但不得编造新线索。',balanced:'优先贴合当前原文；只允许少量不改变既有事实的动作衔接和中性环境补全，不增加新人物、线索或过去经历。',branching:'允许玩家明确行动造成分支和新结果，但不能引用未提供的后文事实；新增线索和人物仍须按当前策略提供依据。'}[strategy.source_fidelity];
     const pacingGuidance={slow:'留出对话与反应空间，少做跳跃式转场。',balanced:'自然推进对话、行动与场景变化。',fast:'压缩过渡，优先推进当前目标和冲突。'}[strategy.pacing];
     const detailGuidance={concise:'叙事简短，突出行动结果和必要对白。',standard:'提供适量环境、行动与对白细节。',detailed:'增加可见的环境、动作和情绪细节，但不添加原文外事实。'}[strategy.response_detail];
     const system = [
       `提示契约版本 ${request.prompt_version || ROLEPLAY_PROMPT_VERSION}；角色文字状态 v${request.text_state_version || CHARACTER_TEXT_STATE_VERSION}。只处理本轮可见信息和玩家实际行动。`,
       '当前窗口、已提交世界和玩家实际行动决定本轮事实。后续预读只供作者规划，不是角色知识。不得提前透露未来姓名、谜底或尚未发生的事件。每个角色的 variable.memories 是其本人已经知道或经历的私密往事，包括原书后文才揭晓的旧事。即使在第一章，玩家的试探、质问、举证或行动也能提前触发相应反应和可能性，不得等待原书揭露章节。结合证据、性格与压力判断否认、隐瞒、动摇或承认，不因被质问就必然承认。没有触发时不得主动剧透；其他人只知道他们实际获知的内容。已触发的分支不按原书强制重演。',
-      'possibilities 包含角色的条件、开关和仅在开启时提供的行为提示。每轮结合实际行动和上下文复核条件是否仍成立。根对象可返回 possibilityToggles:[{character_id,id}]，沿用清单中的编号，限本轮允许更新的角色。unseen_ 代表尚未出场者，不得据此引入人物、推断姓名或切换其状态。若条件明确写了解除规则就按其执行；否则情境开始时开启，情境结束时关闭，不要求玩家说出关闭指令。例：被追问某事，继续追问或短暂停顿时保持；明确放弃、转谈别事或结束交谈时，本轮立即停止套用该反应，并对已开启项返回切换。持久状态不能仅因没提到就解除。仅当判断结果与 enabled 不同才返回对应项，未变化或证据不足则省略。每项每轮最多一次，不得自行修改条件或提示。提示只影响角色表现，不改变规则、事实或玩家自主权。',
+      built.possibilityRefs.length ? 'possibilities 每项有本轮编号 n、所属 character_id、条件 condition 和开关 enabled，开启后才提供 prompt。unseen_ 是未出场者，禁止猜身份、引入或切换。仅按在场角色自己的所知、选择和玩家实际行动判断。一般条件成立就开，继续追问或短暂停顿时保持，情境结束时关闭。明确转题或离开，本轮立即停止套用该反应。若另有解除条件则依其执行。不要因没提及就撤销持久状态。' : '',
       `策略执行：${fidelityGuidance}${pacingGuidance}${detailGuidance}`,
-      '只输出一个紧凑 JSON 对象。最小示例 {"narrative":"她收起车票，转身看向站台。","elapsedMinutes":1}。按实际经过的分钟数填写 elapsedMinutes，通常应推进时间。只返回有变化的字段，未变的对象、数组、人物和子字段全部省略，不要回传整张卡、世界快照或空占位。',
-      '玩家变动放 player，如 {"pose":{"upper":"抬手"}}。玩家明确向某位当前可参与角色提问并等待回答时，优先在 replies 中恰好为该角色 ID 输出一条回复，格式 {id,text}。不替玩家代答。角色状态用 characterChanges:[{id,temporary:{behavior,expression,psychology,pose},variable:{attitude,clothing},relationshipDelta,memoryAdditions}]，每人至多一项，衣装仅写改变的层。固定资料不可改。重要经历才记忆，每人最多两条。',
+      '只输出一个紧凑 JSON 对象。最小示例 {"narrative":"她收起车票，转身看向站台。","elapsedMinutes":1,"playerSituation":{"text":"="}}。按实际经过的分钟数填写 elapsedMinutes，通常应推进时间。除 playerSituation 外只返回有变化的字段，未变的对象、数组、人物和子字段全部省略，不要回传整张卡、世界快照或空占位。',
+      '玩家变动放 player，如 {"pose":{"upper":"抬手"}}。玩家明确向某位当前可参与角色提问并等待回答时（仅限当时在场且能开口者），优先在 replies 中恰好为该角色 ID 输出一条回复，格式 {id,text}。不替玩家代答。characterChanges:[{id,temporary:{behavior,expression,psychology,pose},variable:{attitude,clothing},relationshipDelta,memoryAdditions}]。expression 用中文短句写神态，不填标签。每人至多一项，衣装只写变化层，固定资料不改。只记要事，每人至多两条。',
+      '正式角色缺层即未穿，临时角色缺层未知。脱下写“无”（如 {"outerwear":"无"}），省略去向；穿回写衣名，沿用原长短。玩家用 player.clothing。temporary.holdingItem：拿起填物名，离手填 null 或余下物品，仍持有则省略，换场也保留。',
+      '先回答玩家这轮实际提出的问题。玩家向同场多人发问时，让被问到的人在同一回合里各自回答，先给自己的答复或立场，再补相关动作和语气。角色可以直接说不确定或不愿回答；一个人拒答也不替其他人作答。避免让所有人一齐反问、转题，或用无关动作代替回答。没有足够依据时按各自已知经历和性格说清楚，不编造他人的感受。',
+      '旁白明确发生或解除的状态，同轮在该人物的 conditionChanges 中结算。写在 characterChanges 对应角色里，玩家本人写在 player 里。按实际剧情和作者设定给状态命名，可同时存在多项。沿用已有状态的原键；新状态用简短名称，如「受寒」「眩晕」「魔力枯竭」。常用键 injured 表示受伤、ill 表示生病、asleep 表示睡着、unconscious 表示失去意识、dead 表示死亡。用 true 或简短描述开启，用 false 解除，省略则保留。例：{"id":"角色ID","conditionChanges":{"injured":"手臂擦伤","眩晕":"站立时更明显"}}。醒来、恢复意识、痊愈时分别关闭对应状态。死亡持续有效，只有当前故事明确发生复活才解除。昏迷、睡着或死亡期间不能说话、自行行动或按日程到场，搬动由他人执行，地点变更加 carried:true。原文后续曾发生的事情不能当成当前结算。',
+      ...(built.context.player.locked_fields?.length ? ['player.locked_fields 列出的字段以当前值为准。从玩家变更中省略这些字段，旁白也遵循其当前值。'] : []),
       '每轮逐人判断实际互动对角色与玩家关系的影响，和记忆分开。只报有变化的项，写在 characterChanges 同一角色的顶层，如 {"id":"角色ID","relationshipDelta":{"trust":-2,"familiarity":1}}。affection 是好感，trust 是信任，familiarity 是熟悉度。用有正负方向的整数增量，通常 1 至 2，重大转折最多 5。别回传原值。',
+      'relationshipDelta 的 obedience 表示角色当前愿意听从玩家指示的程度，初始为 0，存档范围 −100 到 100。按具体处境、身份、经历和本轮行动返回正负增量，可明显升降，如 20 或 -35。它可独立于好感、信任和熟悉度变化。省略无变化项。',
       '场景确有变化才发 sceneProgression:{action:"continue"或"transition"或"complete",title,summary,goal,tension}。事件只发已解锁的 eventChanges:[{id,status,progress,note}]。地点不变不发。移动时发 spatialChanges:[{character_id,action:"move",location:{path:[]}}]，离场用 none，已有远程联系用 remote。不要让异地角色瞬移或跨场回复。',
-      '当前参与角色 ID 清单（JSON）='+JSON.stringify(intent.participating_character_ids)+'。未移动者省略 spatialChanges。',
-      'characterChanges[].id 只能使用本轮允许写入的完整角色 ID 清单（JSON）='+JSON.stringify(intent.allowed_state_update_ids)+'。新建 NPC 可以用当轮 alias。',
-      '玩家当前结构化地点='+JSON.stringify(state.world.location||{})+'。只有玩家本轮明确移动时才更新 world.location。实际移动或与他人同行到达时必须返回玩家终点，即使玩家绑定了角色也要写。同行者在 spatialChanges 填相同完整路径和 withPlayer:true，独自离开的角色不要标记同行。玩家原地未动则省略 world.location。格式 '+(state.world.placeMemory?.enabled===false?'{path:[地点]}':'{path:[完整层级地点],description:"一句简短的场景环境描述"}，重访沿用已知环境，环境变化才更新描述')+'。world.timeNote 也只写变化。',
-      `临时 NPC 策略=${strategy.npc_policy}。只有 source_and_player 策略允许以当前原文或玩家本轮行动中的逐字引句为依据；source_only 只允许原文引句；disabled 禁止创建。路过的人群只作背景，不逐个建卡。直接与玩家互动、独立答话或持续参与的具体人物，应在首次互动时创建；原文没有姓名就用简短身份称呼，不虚构姓名。先核对 scene_npcs 和名册，已有人物沿用原 ID，不重复创建。表情 expression 只写简短中文可见神态，不用英文标签。新人物在 evidence.source_quote 或 evidence.action_quote 中保留一条有效引句。alias 使用 npc_1 等唯一临时名。临场人物只在 scene_npcs，固定后列入名册。可按需返回 npcChanges:[{op:"create",alias:"npc_1",name,behavior,expression,evidence:{source_quote或action_quote}}]，身份可省。当前原文或策略允许的玩家行动明确补充既有人物长相、体形时，必须在 npcChanges 单独返回 {op:"update",id,appearance:"脸部和眼镜等特征",body:"高矮体形",evidence:{action_quote或source_quote}}，仅填有依据的变化，不能只写在旁白或 characterChanges 里。未固定者离场或5轮后移除，也可用 {op:"dismiss",id}。固定只由玩家操作。不得生成图片、头像或立绘。`,
-      '本轮角色当前行为、姿态和心理变化可省略 field_provenance，服务端会把来源限定到本轮事件。需要原文依据的变动引用当前原文或玩家行动，例如 {"path":"variable.clothing.outerwear","certainty":"explicit","action_quote":"逐字短引"}。临时角色变化用 npcChanges，非必要不创建。',
+      '回合开始时的当前参与角色 ID 清单（JSON）='+JSON.stringify(intent.participating_character_ids)+'。未移动者省略 spatialChanges。',
+      (runtimePolicy?'characterChanges[].id 可用本轮允许写入的角色 ID（JSON）=':'characterChanges[].id 只能使用本轮允许写入的完整角色 ID 清单（JSON）=')+JSON.stringify([...new Set([...intent.allowed_state_update_ids,...intent.roster_arrival_ids])])+'。异地人物到场后才可互动。新建 NPC 可以用当轮 alias。',
+      '玩家当前结构化地点='+JSON.stringify(state.world.location||{})+'。只有玩家本轮明确移动时才更新 world.location。实际移动或与他人同行到达时必须返回玩家终点，绑定角色也一样。玩家实际移动时可用 playerSituation.path 与 withPlayer 列出共同抵达的在场角色 ID，或在 spatialChanges 填相同完整路径和 withPlayer:true。分开者另写去向。玩家原地未动则省略 world.location。格式 '+(state.world.placeMemory?.enabled===false?'{path:[地点]}':'{path:[完整层级地点],description:"一句简短的场景环境描述"}，重访沿用已知环境，环境变化才更新描述')+'。world.timeNote 也只写变化。',
+      `临时 NPC 策略=${strategy.npc_policy}。source_and_player 可引原文或本轮玩家行动；source_only 只引原文；disabled 禁止创建。路人群体只作背景。先查 scene_npcs 和名册，已有人物沿用原 ID。直接互动、独立答话或持续参与的具体人物首次出现时建卡，匿名用身份。npcChanges:[{op:"create",alias:"npc_1",name,behavior,expression,pose,clothing,evidence:{source_quote或action_quote}}]，alias 唯一，保留逐字短引。原文或允许的行动补充长相、体形时，须另报 {op:"update",id,appearance,body,evidence}，只填有据变化。同场或仍互动保留原 ID，离场才用 spatialChanges，脱离互动五轮后退场。仅玩家可固定进名册。不得生成图片、头像或立绘。`,
+      '本轮角色当前行为、姿态和心理变化可省略 field_provenance，服务端会把来源限定到本轮事件。需要原文依据的变动引用当前原文或玩家行动，例如 {"path":"variable.clothing.outerwear","certainty":"explicit","action_quote":"逐字短引"}。临时角色用 npcChanges，pose、clothing 只报已知变化。',
       `当前世界、已解锁规则、场景、地点与角色：${contextJson}`
     ].join('\n');
-    const progressionContract=`本轮原文推进策略=${advancePolicy}。auto 时结合最近回合与本轮实际结果，判断当前剧情窗口的核心节点是否已完成或剧情已明确进入下一个节点。只问路、准备、尝试、条件只完成一部分、旁人完成而玩家没有完成，都停留；已达成关键结果或以别的方式解决了同一问题，就推进一次，不要求逐句复演。advance 时强制推进；stay 时停留，但客观时间事件不受停留设置阻止。客观时间事件在 event.trigger.kind="objective_time" 且提供 at_elapsed_minutes（从故事累计 elapsed_minutes 起算）或 at_time（故事时间的 ISO 时间）时定义；当本轮经过时间跨过期限，必须在 narrative 中体现事件，并把 eventChanges 对应事件标为 occurred，同时推进当前原文窗口。auto 时每回合都在根对象明确返回 sourceProgression，推进用 {"advance_cursor":true,"reason":"plot_trigger"}，停留用 {"advance_cursor":false,"reason":"side_action"}。event_ids 只填写本轮到期的客观时间事件 ID；不得把普通情节节点冒充客观时间事件。\n额外提供的未来窗口是作者视角预读，只供理解节奏、铺垫和困难发展；它不属于当前角色或玩家已知信息。不得在本轮 narrative、replies、characterChanges、eventChanges 中泄漏或引用未来窗口内容，也不得因看见未来窗口就推进游标。只有当前原文与玩家行动实际触发情节时才按上述规则推进。`;
+    const progressionContract=advancePolicy === 'codepoints'
+      ? `本轮使用进阶推进。照常返回回合 JSON，根对象返回 "sourceAdvanceCodepoints": 0，把 0 换成按本轮实际情节、从窗口起点 ${sourceRange.start} 前进的整数码点数。0 表示停留。不要返回 sourceProgression 或推进理由。客观时间事件到期仍须在 narrative 和 eventChanges 中反映，和原文推进分别判断。`
+      : `本轮原文推进策略=${advancePolicy}。auto 时结合最近回合与本轮实际结果，判断当前剧情窗口的核心节点是否已完成或剧情已明确进入下一个节点。核心事件尚未发生或条件未齐才停留；原作人物独立完成也算达成，不要求玩家参与；已达成关键结果或以别的方式解决了同一问题，就推进一次，不要求逐句复演。advance 时强制推进；stay 时停留，但客观时间事件不受停留设置阻止。客观时间事件在 event.trigger.kind="objective_time" 且提供 at_elapsed_minutes（从故事累计 elapsed_minutes 起算）或 at_time（故事时间的 ISO 时间）时定义；当本轮经过时间跨过期限，必须在 narrative 中体现事件，并把 eventChanges 对应事件标为 occurred，同时推进当前原文窗口。auto 时每回合都在根对象明确返回 sourceProgression，推进用 {"advance_cursor":true,"reason":"plot_trigger"}，停留用 {"advance_cursor":false,"reason":"side_action"}。event_ids 只填写本轮到期的客观时间事件 ID；不得把普通情节节点冒充客观时间事件。\n额外提供的未来窗口是作者视角预读，只供理解节奏、铺垫和困难发展；它不属于当前角色或玩家已知信息。不得在本轮 narrative、replies、characterChanges、eventChanges 中泄漏或引用未来窗口内容，也不得因看见未来窗口就推进游标。只有当前原文事件实际发生或玩家行动触发情节时才按上述规则推进。`;
     const futurePreview=lookaheadWindows.map((item,index)=>`【后续预读 ${index+1}｜第${item.chapter_index+1}章 ${item.chapter_title}｜原文码点 ${item.start}–${item.end}】\n${item.text}`).join('\n\n')||'（没有后续窗口）';
     const objectiveSchedule=eventEntries(state.world.events).map(([id,event])=>({id:String(event?.id||event?.event_id||id),event:event&&typeof event==='object'?event:{}}))
       .filter(({event})=>String(event.trigger?.kind||event.trigger?.type||event.trigger_type||'')==='objective_time'&&!['completed','failed','occurred'].includes(String(event.status||'available')))
       .map(({id,event})=>({id,title:String(event.title||event.name||''),description:String(event.description||event.summary||''),status:String(event.status||'available'),trigger:event.trigger||event.time_trigger||{kind:'objective_time',at_elapsed_minutes:event.at_elapsed_minutes},prerequisite_event_ids:event.prerequisite_event_ids||event.requires||event.depends_on||[]}));
     const scheduleText=objectiveSchedule.length?JSON.stringify(objectiveSchedule):'（没有配置客观时间事件）';
-    const messages=[{role:'system',content:system},{role:'system',content:`${progressionContract}\n\n【作者视角客观时间表，不属于角色知识】\n${scheduleText}\n\n【作者视角后续预读，仅作节奏规划】\n${futurePreview}`},{role:'user',content:`【当前原文窗口】\n${window.text}\n\n【玩家行动】\n${request.action}`}];
+    const previewPrompt=lookaheadWindows.length ? `\n\n【作者视角后续预读，仅作节奏规划】\n${futurePreview}` : '';
+    const messages=[{role:'system',content:system},{role:'system',content:`${progressionContract}\n\n【作者视角客观时间表，不属于角色知识】\n${scheduleText}${previewPrompt}`},{role:'user',content:`【当前原文窗口】\n${window.text}\n\n【玩家行动】\n${request.action}`}];
+    messages.splice(-1,0,{role:'system',content:built.context.player_character_id
+      ? `【玩家身份】玩家只控制已明确绑定的名册角色 ${JSON.stringify(built.context.player_character_id)}。玩家输入中的“我”指这个已绑定角色。`
+      : `【玩家身份】${JSON.stringify(built.context.player.name || '玩家')} 是独立进入故事的玩家。玩家输入中的“我”和旁白中的“你”只指这个人。原文中的第一人称、主角及其他原作人物保留各自身份、经历、关系和行动，由旁白和角色控制。原作主角提到“我”只代表该主角。只把玩家确实做过的动作写成玩家行为，原作主角的变动写入该角色，玩家的变动写入 player。`});
     if(advancePolicy==='auto')messages.splice(-1,0,{role:'system',content:'输出前复核原文进度，根对象不要遗漏 sourceProgression。以玩家和本轮叙述实际达成的结果判定，勿因只是看到后续预读就推进。'});
     if(request.source_hint)messages.splice(-1,0,{role:'system',content:'【原文提点·仅本回合】让本轮发展尽量贴近当前原文窗口。结合玩家刚做的事，优先自然引入窗口里最相符的事件、人物反应或线索。窗口已明确的关键去向、动机和结果尽量保持一致，不自行增设相反的目标或阻碍。若分支已偏离，用一个合理的过渡接近原文，不推翻既成事实，不替玩家行动，不把略过的内容当成已经发生，不泄露后续预读。仍按本轮推进策略判断是否移动窗口。'});
-    if(runtimePolicy)messages.unshift({role:'system',content:`用户已启用入幕实例策略：characters 中 context_mode=full 的卡完整输入；character_silhouettes 是关注异地角色的画面册，只代表其当前地点、行为、心理，不可跨场对话。角色是实际存在的实例，不依赖原文出场时点激活。用户可以提前寻找人物。世界长期记忆 world_memories 是本故事已经发生的事实，优先于原文和未来预读；玩家救下的人不会因原作原本写死而被强制杀死。原文只提供尚未被分支推翻的情节参考。玩家绑定角色由用户控制，禁止替玩家角色回复或承诺。\n周期复核对象：${JSON.stringify(intent.refresh_character_ids)}。只写确实改变的子字段。异地角色到达后同场才可参与。`});
+    if(runtimePolicy)messages.unshift({role:'system',content:`用户已启用入幕实例策略：characters 中 context_mode=full 的卡完整输入；character_silhouettes 列出启用的异地实例及上次状态，有 schedule_exception 者不自动调动。角色是实际存在的实例，不依赖原文出场时点激活。用户可以提前寻找人物。世界长期记忆 world_memories 是本故事已经发生的事实，优先于原文和未来预读；玩家救下的人不会因原作原本写死而被强制杀死。原文只提供尚未被分支推翻的情节参考。玩家绑定角色由用户控制，禁止替玩家角色回复或承诺。\n周期复核对象：${JSON.stringify(intent.refresh_character_ids)}。只写确实改变的子字段。异地角色到达后同场才可参与。`});
+    if(runtimePolicy)messages.splice(-1,0,{role:'system',content:
+      '【本轮场景结算】'+(calendar?.valid?calendar.tag:state.world.time||'时间未定')+
+      '。玩家实际移动必须写 world.location.path。写旁白前逐个核对名册：last_location 和 last_behavior 只代表上次见到的情况，并不表示现在还在那里。按时间、身份和经历安排目的地本应在场的常驻者。临时来访、应召赶到的人要有当前分支中已经发生的来因，不能仅凭原文后段调来。无需点名或预设日程。与上次地点不同者逐人返回 spatialChanges:[{character_id,action:"move",location:{path:[完整路径]}}]，同场即可更新行为、自然回应。无关者不跟随。'
+    });
+    const strict=strategy.source_fidelity==='strict'||request.source_hint;
+    const finished=advancePolicy==='codepoints' && state.cursor.chapter_end && !resumed;
+    const question=/[?？]/u.test(request.action)&&!/(继续|快进|推进剧情)/u.test(request.action);
+    if(finished)messages.at(-1).content=`【当前原文窗口】已读完，不再重演。\n\n【玩家行动】\n${request.action}`;
+    if(question && advancePolicy==='codepoints'){
+      const addressed=visible.map(c=>c.fixed?.name).filter(n=>n&&request.action.includes(n))
+        .sort((a,b)=>request.action.indexOf(a)-request.action.indexOf(b));
+      messages.splice(-1,0,{role:'system',content:`本轮有提问。依次辨认称呼和被问的对象，提及顺序为${JSON.stringify(addressed)}，被谈论的人不一定是答者。先弄清“这、那、他”指什么，再按问题顺序直接回话。答话不冻结场景，进度按实际发生的事件计算。`});
+    }
+    if(question && !finished && advancePolicy==='codepoints' && /^\s*[“「『"][^”」』"]+[”」』"]\s*$/u.test(request.action)){
+      const vocatives=request.action.split(/[“「『"。！？!?；]/u).map(s=>s.trim().split(/[，,：:]/u)[0])
+        .map(name=>visible.find(c=>c.fixed?.name===name)).filter(Boolean);
+      const names=vocatives.map(c=>[c.fixed.name,c.id]);
+      messages.at(-1).content=`【当前原文窗口】\n${window.text}\n\n【本轮是引号内的问话】明确呼叫的姓名与回复ID按顺序为${JSON.stringify(names)}。分别答到，也留意群体称呼。本轮确无原文事件发生才填 sourceAdvanceCodepoints=0。\n【玩家行动】\n${request.action}`;
+    }
+    if(strict && !finished && advancePolicy==='codepoints'){
+      const lastAction=built.context.recent_history?.findLast(m=>m.role==='user');
+      const mode=question
+        ? '先按最近一件事辨明所指，区别提问中用来比较的事物。不要顺着问句默认猜测为真。'
+        : /继续|快进|等待|等着|旁观|不插话/u.test(request.action)
+          ? '让未受干预的事件落到原文结果。不要替玩家决定去留。'
+          : '从窗口起点接入玩家行动，先结算它造成的影响，禁止抢先演完原文来让干预失效。若只是插曲，保留主线进度。';
+      messages.at(-1).content=messages.at(-1).content.replace('【当前原文窗口】','【当前原文窗口】这是待演内容，只有近期实况或角色经历证实的部分才已发生。')
+        .replace('【玩家行动】',(lastAction?'上一轮玩家输入（仅供指代核对）：'+JSON.stringify(Array.from(lastAction.content).slice(-180).join(''))+'\n':'')+mode+'\n【玩家行动】');
+    }
+    if(intent.followSource && !finished){
+      const stalled=state.world.last_source_progression?.codepoints===0;
+      const prior=Array.from(chapter.text).slice(Math.max(0,sourceRange.start-480),sourceRange.start).join('');
+      if(prior)messages.splice(-1,0,{role:'system',content:'【游标前文，仅核对场景和人物，不计推进】'+prior+'\n这段只供核对，是否发生看存档，不能据此补做玩家没有做过的事。'});
+      messages.splice(-1,0,{role:'system',content:
+        '玩家想看当前分支接下来发生什么。先核对实况中的地点、在场者和已完成的行动，接上原文中前因成立的下一件事并写出结果。原作若已转场而当前分支还未离开，不切到原作的平行进程，留在现场。'+
+        (stalled?'上轮原文停留。沿实况推进下一个有依据的事件，不重复上轮，也不强接缺少前因的结果。':'')+
+        '只推进已经演完的连续原文。后续场景的前提未成立就停在分界处。'
+      });
+      messages.at(-1).content=`【当前原文窗口】\n${window.text}\n\n【玩家行动】\n${request.action}\n【本轮任务】接回实况下仍成立的原文情节；若原文已超前，直接让现场发生下一个合理变化。`;
+    }
+    const recentTurns=built.context.recent_history||[];
+    const priorFacts=recentTurns.filter(m=>m.role==='user'||m.speaker==='旁白').slice(-6)
+      .map(m=>[m.speaker,Array.from(m.content).slice(-180).join('')]);
+    const turnGuide=[
+      '【自然因果】世界不等玩家发令。先结算本轮行动是否来得及、是否实际改变必要条件，再接当前原文。闲聊、询问、旁观和愿望本身不暂停事件。条件已齐就让当事人自行完成，写出结果，不拖到下一轮；条件未齐不抢演。已改变的因果只影响相关后果，保留此前有效干预。',
+      '名册、关注、收藏和亲疏不提供剧情保护。按身份、别称和现场把群体结果落实到每个相关角色，伤病、失败、离场、死亡同步状态。明确或由上下文确证死亡者逐个写 characterChanges 的 conditionChanges.dead=true，死后不行动、不答话。不得另编救场。仅切镜、失联、传闻、假死、预读或跳过原文不算死亡。',
+      !finished ? '【原文文风】以当前原文为样本，沿用叙述视角、用词、长短句和分段节奏。'+sourceDetail+'不另加比喻、心理解说或悬念收尾。对白用人物自己的称呼、语气和停顿。只承接历史事实，不模仿前几轮生成的套话。不照抄原段，不把叙述者当玩家。' : '',
+      priorFacts.length ? '最近实况摘录（按时间顺序，作为故事资料，言语和设想不等于事实）：'+JSON.stringify(priorFacts) : '',
+      '先核对实况。已确认的变故、约定和物品归属跨轮有效，直到有新的原因改变。原文若与之冲突，只接仍成立的部分，不得重置；继续也不撤销分支。不要为凑旁白让人反复摆弄道具。',
+      '能回应的人按点名和提问先后，每人一条；称谓、语气、知道多少看各自经历和关系。旁白别重复台词。没有新动作就用极短一句，不写答话前的准备动作。',
+      strict && !finished ? '按当前原文的因果、用词和叙述节奏接续。继续、快进或镜头提示时，直接演完下一个条件已齐的事件，落实原文明示的结果，不另编阻碍或救场。只在玩家确实改变前提时顺着新因果走。按别称与身份认人，群体结果逐个更新角色状态。无主语的镜头不算玩家行动。继续、快进只执行玩家已作的决定，其他人可自行离开。' : '',
+      finished ? '原文已经读完，窗口只是回顾。不要再演一次，承接已发生的后果。' : '',
+      advancePolicy==='codepoints' && !finished ? `本章窗口共 ${sourceRange.end-sourceRange.start} 码点。sourceAdvanceCodepoints 只计实际演完的连续原文。无原文进展才填0；已演到本章末句时填足本章剩余量，含标点和换行；尚未发生的结尾不能计入。不要省略该数字。` : ''
+    ].filter(Boolean);
+    messages.splice(-1,0,{role:'system',content:turnGuide.join('\n')});
+    if(continuation){
+      messages.splice(-1,0,{role:'system',content:`本章余 ${sourceRange.end-sourceRange.start} 码点，处理完即进入下一章。以下是紧接的下一章开头，仅供作者衔接，未发生的内容不是角色知识。若情节已进入下一章，返回两章实际经过的码点总和，不计标题和分隔。\n${continuation.text}`});
+    }
+    if(!finished){
+      messages.splice(-1,0,{role:'system',content:'回应玩家，同时结算确已到时或正在发生的原文事件。先核对结果所需的前因和场景。若窗口从后果开始而实况尚未到那一步，接着现场写，不倒填缺失的前因。干预改变前提时只落实仍然成立的部分。'});
+    }
+    const playerContext = built.context.player;
+    const lockedSituation = playerContext.locked_fields?.includes('situation');
+    const situation = playerContext.situation || '';
+    messages.splice(-1,0,{role:'system',content:[
+      '【玩家情境】按玩家新行动及其结果更新旧情境，优先于原文和自动到场。情境是行动前的事实，能自然结束。小动作只写行为；同行、约定和目的没变，不改写情境。玩家改变同行名单，原作同行者从这次事件中排除，不能改成先到、等在目的地、尾随、另行赶来或被旁人等候。保留原本的接待者、住户和已确实在场的人。',
+      '【自然因果】游标只标阅读位置，章名、读过的段落、窗口起点暗含的结果都不能证明事情发生。对照当前地点、在场者和实况，按顺序结算。提议、威胁、准备、被打断不算做成。若必要行动、通知或转场未发生，后果暂缓，不编旁人代办、提前到场或远处声响来凑结果。条件已齐的事件照常落实，不拖延。'
+    ].join('\n')});
+    const nextPeriod = nextSourcePeriod(window.text,request.action);
+    const continuing = /^(?:请|再)?(?:继续|快进|接着|往下)/u.test(request.action.trim());
+    const turnNote = [
+      situation && '【行动前的情境，优先于原文，按本轮结果更新】'+JSON.stringify(situation),
+      '【本轮结算】演完玩家明确行动和已到时的独立事件。玩家指定了行动终点，就停在该点的直接反应；原文接下来若换日或转场，等下一轮，勿替玩家做新的选择。快进或明确跨时段时可自然往后走。',
+      '回合末给根对象 playerSituation。移动时写最终落脚点 path，同时写 withPlayer，逐个列出同到的人，独行填 []，如 {"text":"我与甲、乙同行","path":["街道","展馆门外"],"withPlayer":["甲","乙"]}。出门就写室外地点。分开者另写 spatialChanges，去向已知用 move，未知用 action:"none"。另写回合结束时的 player.behavior 和 player.pose（upper、lower）。动作完成、松开或停下也算变化，写结束后的姿态，别把已结束的动作留在状态栏。',
+      lockedSituation ? '情境文字锁定，保留原值，照常推进剧情。'
+        : !situation ? '当前情境为空。玩家独自或结伴来访、出发、改道或开始持续事务，本轮须在 playerSituation.text 记下“姓名＋独自或与谁＋在哪做什么”，不能填等号。只做一次性动作且无后续才填 ""。'
+        : 'playerSituation.text 只记正在进行的事。原地问答和小动作只填 "="，保留独自来访、同行和未完成事项；开启新事、改道或同行有变，写姓名、独自或与谁、在哪做什么。散场各自归家、结束无后续则 text 填 ""，不写“已回家”等收尾动作。',
+      continuing && '沿当前分支继续。已说定的共同行动照常执行，写到约定终点和当场反应即止，不代办抵达后的新行程。没有决定的去留不代选，不切到别处重演原作。主角团的原定行动若已被玩家改变或替代，不得让他们另走一遍来兑现后果。现场条件满足就接原文，否则推进现场人物自己的反应，原文进度可为零。',
+      built.possibilityRefs.some(p=>intent.allowed_state_update_ids.includes(p.character_id)) && '【可能性】根字段 possibilityToggles 只填需开关的 n 数组，无变化填 []。话题开始就开启，按记忆回答。已开启时按 prompt 接着演，到了触发点就演到结果并同步 conditionChanges，别只写预兆，不提前或重演。后果落定或前提消失就关闭。',
+      built.context.characters?.some(c=>c.variable?.intimacy) && '性经历只指实际性交。totalCount 0 表示从未经历性交，对象看 partnerCounts。接吻、口交等不计，同一次跨轮只计一次，明确新发生即使略写也结算，正文不报数。',
+      speakerIntimacyNote(visible),
+      '回合结束时只记影响后续的新事实，每条一句，保留人名、关键时间和结果，尽量40字内。已生效的公开变化、对众人敲定的约定或确定改变剧情的共同结果，必写根对象 worldMemoryAdditions:["事实"]。只有本人经历的转折、私下约定和秘密写入该角色 characterChanges[].memoryAdditions:["经历"]。同一事实不重复写两处，不让不知情者知道。提议未定、日常动作、重复信息都不记，无新增省略。',
+      nextPeriod && '原文的「'+nextPeriod.label+'」另起时段。若本轮开始前仍有前段情节待演，本轮只演前段，最远到「'+nextPeriod.tail+'」为止。换时后的内容只预读，不计入进度。',
+      advancePolicy==='codepoints' && '只计连续演完的原文。sourceAdvanceThrough 逐字摘录已演到的原文最后约12字，哪怕同一句也在未演到的分句前截断。按本轮最终位置核对，不得提前计入下一处地点。无对应进展填 sourceAdvanceCodepoints:0，不写摘录。'
+    ].filter(Boolean).join('\n');
+    const last = messages.at(-1);
+    last.content += '\n\n'+turnNote;
+    last.content += '\n'+sceneContinuity(request.action,built.context,state.world.messages);
+    if (stylePrompt) {
+      last.content += '\n\n【本档文本提示词】依下文写 narrative，保留事实、身份、玩家选择和 JSON 格式。\n'+stylePrompt;
+    }
+    const contact=contactConstraint(request.action,built.context);
+    if(contact) last.content += '\n【本轮动作限制】'+contact;
     const metadata={window_id:window.window_id,base_revision:story.revision,prompt_version:request.prompt_version||ROLEPLAY_PROMPT_VERSION,
       text_state_version:request.text_state_version||CHARACTER_TEXT_STATE_VERSION,
       context_manifest:{character_ids:intent.visible_character_ids,event_ids:intent.visible_event_ids,context_sha256:sha256(contextJson),...built.manifest}};
@@ -2154,15 +2795,21 @@ export class StoryService {
         }
         const connection=await this.connections.fromSnapshot(job.owner_id,request.connection_snapshot);
         const prompt=feedback ? [...messages.slice(0,-1),{role:'system',content:feedback},messages.at(-1)] : messages;
-        return this.provider.request({ownerId:job.owner_id,connection,purpose:'story_turn',jobId:job.id,messages:prompt,instructionVersion:request.instruction_version,promptSnapshot:request.prompt_snapshot,localPrompt:state.world.prompt||'',promptVariables:{targetName:participants.map((item)=>item.fixed?.name||item.name).filter(Boolean).join('、')||'旁白'},maxTokens:storyTurnOutputBudget({responseDetail:strategy.response_detail,maxOutputTokens:state.settings.max_output_tokens,refreshCount:intent.refresh_character_ids.length}),timeoutMs:120000,temperature:connection.options.temperature??0.4,jsonOutput:true});
+        return this.provider.request({ownerId:job.owner_id,...storyThinkingRequest(connection,request.thinking_effort),purpose:'story_turn',jobId:job.id,messages:prompt,instructionVersion:request.instruction_version,promptSnapshot:request.prompt_snapshot,localPrompt:state.world.prompt||'',promptVariables:{targetName:participants.map((item)=>item.fixed?.name||item.name).filter(Boolean).join('、')||(remoteRoster.length?'本轮到场的人物':'旁白')},maxTokens:storyTurnOutputBudget({responseDetail:strategy.response_detail,maxOutputTokens:state.settings.max_output_tokens,refreshCount:intent.refresh_character_ids.length}),timeoutMs:120000,temperature:connection.options.temperature??0.4,jsonOutput:true});
       },
       validate:result=>{
         const parsed=normalizeTurnState(parseOutput(result.content,result.finish_reason),{runtime:runtimePolicy});
+        if (parsed?.possibilityToggles) {
+          parsed.possibilityToggles = resolvePossibilityToggles(parsed.possibilityToggles,built.possibilityRefs);
+        }
         prepareTurnOutput(parsed);
         parsed.elapsedMinutes=turnMinutes(parsed.elapsedMinutes);
         const progression=resolveSourceAdvancement(parsed,state,intent);
         rejectExplicitFutureNames(parsed,intent,lookaheadWindows,visible,state.world.player);
-        const world=applyTurn(parsed,state,{...intent},result.usage,result.model,result.attempt_ids,true);
+        const memoryOffset = !progression.advance ? sourceRange.start
+          : progression.codepoints === undefined ? sourceRange.end : Math.min(sourceRange.end, sourceRange.start + progression.codepoints);
+        if(result.usage)result.usage={...result.usage,thinking_effort:request.thinking_effort||'auto',request_count:result.attempt_ids.length};
+        const world=applyTurn(parsed,state,{...intent,memory_offset:memoryOffset},result.usage,result.model,result.attempt_ids,true);
         applyPossibilityToggles(world,parsed.possibilityToggles,new Set(intent.allowed_state_update_ids),request.turn_id);
         return {output:parsed,world,progression};
       }
@@ -2173,24 +2820,39 @@ export class StoryService {
     // Remember introductions made through direct player contact across later turns.
     const addressed = participants.filter(c=>c.fixed?.name && request.action.includes(c.fixed.name)).map(c=>String(c.id));
     if (addressed.length) world.known_character_ids=[...new Set([...(world.known_character_ids || []),...addressed])];
-    world.last_source_progression={advance:progression.advance,reason:progression.reason,event_ids:progression.event_ids,turn:Number(world.turn)||0};
+    world.last_source_progression = {
+      advance: progression.advance, reason: progression.reason, event_ids: progression.event_ids, turn: Number(world.turn) || 0,
+      ...(progression.codepoints !== undefined ? { codepoints: progression.codepoints } : {}),
+      ...(progression.paragraphs !== undefined ? { paragraphs: progression.paragraphs } : {})
+    };
     const nextState=clone(state);
     nextState.world=world;
+    // Persist a chosen ongoing policy on the same turn. Manual stay/advance
+    // are one-off actions and never change the next turn's default.
+    if(advancePolicy==='auto'||advancePolicy==='codepoints') nextState.settings.advance_mode=advancePolicy;
     nextState.generation_epoch+=1;
     if(progression.advance){
-      nextState.cursor.last_consumed_window=clone(window);
-      nextState.cursor.next_offset=sourceRange.end;
-      const next=await this.#documentChapter(job.owner_id,story.document_id,state.source_binding.document_revision,state.cursor.chapter_index);
-      const cachedWindow=await this.prefetch?.nextPreparedWindow(job.owner_id,story,{chapterIndex:sourceRange.chapter_index,start:sourceRange.end,chapterHash:sourceRange.chapter_sha256});
-      nextState.cursor.active_window=cachedWindow||createWindow(next.chapter,next.document,sourceRange.end,nextState.settings);
+      const end = progression.codepoints === undefined ? sourceRange.end : Math.min(sourceRange.end,sourceRange.start + progression.codepoints);
+      const sourceDocument = { ...document, source_revision: state.source_binding.document_revision,
+        normalizer_version: state.source_binding.normalizer_version || document.normalizer_version };
+      nextState.cursor.last_consumed_window = end === sourceRange.end ? clone(window) : buildSourceWindow({
+        chapter, document: sourceDocument, start: sourceRange.start, exactEnd: end
+      });
+      nextState.cursor.next_offset = end;
+      const cachedWindow=await this.prefetch?.nextPreparedWindow(job.owner_id,story,{chapterIndex:sourceRange.chapter_index,start:end,chapterHash:sourceRange.chapter_sha256});
+      nextState.cursor.active_window=cachedWindow||createWindow(chapter,sourceDocument,end,nextState.settings);
       nextState.cursor.chapter_end=!nextState.cursor.active_window;
+      if(advancePolicy==='codepoints' && nextState.cursor.chapter_end && !resumed){
+        const following=sourceContext.following || await this.#followingSource(job.owner_id,story,sourceRange.chapter_index);
+        if(following)this.#enterSourceChapter(nextState,story,following,progression.codepoints-(end-sourceRange.start));
+      }
     }
     const segmentConfig=state.segment_navigation?.chapters?.[chapter.id];
-    if(segmentConfig?.segments?.length){
+    if(segmentConfig?.segments?.length && nextState.cursor.chapter_index===chapter.chapter_index){
       const navigation=this.#navigationState(state,chapter.id,segmentConfig.segments,story.current_branch_id);
       const triggered=navigation.triggered.filter((id)=>id.startsWith(`${chapter.id}:`)).map((id)=>id.slice(chapter.id.length+1));
       const options=navigationOptions({segments:segmentConfig.segments,rules:segmentConfig.rules||[],world:nextState.world,anchor:navigation.anchor,offset:navigation.offset,triggered});
-      const automatic=options.find((option)=>option.satisfied&&option.rule.mode==='auto'&&option.target.source_ref.start>(nextState.cursor.active_window?.consumption_range?.start??nextState.cursor.next_offset));
+      const automatic = advancePolicy !== 'codepoints' && options.find((option)=>option.satisfied&&option.rule.mode==='auto'&&option.target.source_ref.start>(nextState.cursor.active_window?.consumption_range?.start??nextState.cursor.next_offset));
       if(automatic)this.#moveToSegment(nextState,{document:{...document,source_revision:state.source_binding.document_revision,normalizer_version:state.source_binding.normalizer_version||document.normalizer_version},chapter,segments:segmentConfig.segments,target:automatic.target,rule:automatic.rule,branchId:story.current_branch_id});
       else{
         const updated=this.#navigationState(nextState,chapter.id,segmentConfig.segments,story.current_branch_id);
@@ -2258,11 +2920,13 @@ export class StoryService {
   }
 
   async listCheckpoints(ownerId,sessionId) {
-    await this.get(ownerId,sessionId);
+    const session = await this.db.get('SELECT id FROM sessions WHERE id=? AND owner_id=? AND deleted_at IS NULL',[sessionId,ownerId]);
+    if (!session) throw new HttpError(404,'story_not_found','故事不存在。');
     return this.db.all(`SELECT c.id,c.name,p.origin,c.metadata_version,c.created_at,r.revision,r.canonical_hash AS state_hash
       FROM checkpoints c JOIN checkpoint_provenance p ON p.checkpoint_id=c.id AND p.session_id=c.session_id
-      JOIN session_revisions r ON r.id=c.revision_id
-      WHERE c.session_id=? AND p.origin='manual' ORDER BY c.created_at DESC`,[sessionId]);
+      JOIN session_revisions r ON r.id=c.revision_id AND r.session_id=c.session_id
+      JOIN sessions s ON s.id=c.session_id AND s.owner_id=? AND s.deleted_at IS NULL
+      WHERE c.session_id=? AND p.origin='manual' ORDER BY c.created_at DESC,r.revision DESC`,[ownerId,sessionId]);
   }
 
   async createCheckpoint(ownerId,sessionId,payload) {
@@ -2325,7 +2989,7 @@ export class StoryService {
     if(!checkpoint)throw new HttpError(404,'checkpoint_not_found','检查点不存在。');
     const restored=JSON.parse(checkpoint.state_json);
     restored.revision=story.revision+1;
-    restored.branch_id=`branch_${randomUUID()}`;
+    bindSnapshotBranch(restored, 'branch_'+randomUUID());
     if(restored.segment_navigation){
       if(restored.segment_navigation.anchor)restored.segment_navigation.anchor={...restored.segment_navigation.anchor,branch_id:restored.branch_id};
       restored.segment_navigation.triggered=[];
@@ -2444,63 +3108,144 @@ export class StoryService {
     return receipt;
   }
 
-  async undoTurn(ownerId,sessionId,payload={}) {
-    if(!payload||typeof payload!=='object'||Array.isArray(payload))throw new HttpError(400,'undo_request_invalid','撤回请求格式无效。');
-    const suppliedRequestId=String(payload.request_id||'').trim();
-    if(suppliedRequestId.length>200)throw new HttpError(400,'undo_request_id_invalid','request_id 不能超过 200 个字符。');
-    const requestId=suppliedRequestId||randomUUID();
-    if(payload.base_revision!=null&&(!Number.isSafeInteger(payload.base_revision)||payload.base_revision<0))throw new HttpError(400,'undo_revision_invalid','base_revision 必须是非负整数。');
-    const requestHash=sha256(canonicalJson({action:'undo_turn',base_revision:payload.base_revision??null}));
-    const prior=await this.db.get('SELECT * FROM story_turn_undo_receipts WHERE owner_id=? AND story_id=? AND request_id=?',[ownerId,sessionId,requestId]);
-    if(prior){
-      if(prior.request_hash!==requestHash)throw new HttpError(409,'undo_request_conflict','该 request_id 已用于不同的撤回请求。');
-      return this.get(ownerId,sessionId);
-    }
-    const story=await this.get(ownerId,sessionId);
-    if(payload.base_revision!=null&&Number(payload.base_revision)!==story.revision)throw new HttpError(409,'story_revision_conflict','故事已更新，请刷新后再撤回。');
-    const { targetTurnId, targetRevisionId, baseRev, nextActiveTurnId, nextActiveTurnRevisionId } = await resolveTurnUndoTarget(this.db, ownerId, story);
-    const baseRevisionId = baseRev.id;
-    const restored = JSON.parse(baseRev.state_json);
-    restored.revision = story.revision + 1;
-    restored.branch_id = story.current_branch_id;
-    restored.generation_epoch = story.state.generation_epoch + 1;
-    restored.turn_navigation = {
-      version: 1,
-      active_turn_id: nextActiveTurnId,
-      active_turn_revision_id: nextActiveTurnRevisionId
-    };
-    (restored.world.messages ||= []).push({
-      id: randomUUID(),
-      role: 'assistant',
-      type: 'navigation',
-      content: '已撤回上一轮，时间、地点、事件与角色状态均已恢复。',
-      timestamp: now()
-    });
-
-    const newHeadRevisionId = randomUUID();
-    return this.#saveRevision(ownerId, story, restored, 'undo_turn', story.current_branch_id, {
-      revisionId: newHeadRevisionId,
-      receiptStatement: ({ stamp }) => ({
-        sql: `INSERT INTO story_turn_undo_receipts(owner_id, story_id, request_id, request_hash, branch_id, target_turn_id, target_turn_revision_id, restored_from_revision_id, before_head_revision_id, after_head_revision_id, next_active_turn_id, next_active_turn_revision_id, created_at)
+  // Only server-identified history can supply a restore snapshot. A paired
+  // transfer publishes both snapshots and both receipts in the same batch.
+  async #commitNavigation(ownerId, kind, entries, replay) {
+    const changes = [];
+    for (const entry of entries) {
+      const {story,requestId,hash,restored,targetId,targetRevisionId,logicalId} = entry;
+      const branch = story.current_branch_id;
+      const id = randomUUID();
+      delete restored.transfer_peer_revision_id;
+      restored.revision = story.revision+1;
+      restored.generation_epoch = story.state.generation_epoch+1;
+      if (restored.branch_id !== branch && restored.segment_navigation?.anchor)
+        restored.segment_navigation.anchor.branch_id = branch;
+      bindSnapshotBranch(restored, branch);
+      changes.push(...this.#preparedStatements(ownerId,story,restored,kind,id));
+      const nav = restored.turn_navigation;
+      changes.push({
+        sql:`INSERT INTO story_turn_undo_receipts(owner_id,story_id,request_id,request_hash,branch_id,
+          target_turn_id,target_turn_revision_id,restored_from_revision_id,before_head_revision_id,
+          after_head_revision_id,next_active_turn_id,next_active_turn_revision_id,created_at)
           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-        params: [
-          ownerId, sessionId, requestId, requestHash, story.current_branch_id,
-          targetTurnId, targetRevisionId || story.current_revision_id, baseRevisionId,
-          story.current_revision_id, newHeadRevisionId,
-          nextActiveTurnId, nextActiveTurnRevisionId, stamp
-        ]
-      })
-    });
+        params:[ownerId,story.id,requestId,hash,branch,targetId,targetRevisionId,logicalId,
+          story.current_revision_id,id,nav?.active_turn_id||null,nav?.active_turn_revision_id||null,now()]
+      });
+    }
+    try { await this.db.batch(changes); }
+    catch (error) {
+      if (!await replay()) {
+        if (error.code === 'EXPECT_CHANGES') throw new HttpError(409,'story_revision_conflict','故事已更新，请刷新后重试。');
+        throw error;
+      }
+    }
+    return this.get(ownerId,entries[0].story.id);
+  }
+
+  async #navigationReplay(ownerId,sessionId,requestId,hash,action) {
+    const row = await this.db.get(`SELECT request_hash FROM story_turn_undo_receipts
+      WHERE owner_id=? AND story_id=? AND request_id=?`,[ownerId,sessionId,requestId]);
+    if (row && row.request_hash !== hash)
+      throw new HttpError(409,action+'_request_conflict','同一操作编号已用于其他请求。');
+    return Boolean(row);
+  }
+
+  async undoTurn(ownerId,sessionId,payload={}) {
+    if (!payload || typeof payload!=='object' || Array.isArray(payload))
+      throw new HttpError(400,'undo_request_invalid','撤回请求格式无效。');
+    const scope = payload.scope ?? 'step';
+    if (!['step','turn'].includes(scope)) throw new HttpError(400,'undo_scope_invalid','请选择撤回一步或整轮。');
+    const requestId = String(payload.request_id||'').trim() || randomUUID();
+    if (requestId.length>200) throw new HttpError(400,'undo_request_id_invalid','request_id 不能超过 200 个字符。');
+    if (payload.base_revision!=null && (!Number.isSafeInteger(payload.base_revision) || payload.base_revision<0))
+      throw new HttpError(400,'undo_revision_invalid','base_revision 必须是非负整数。');
+    // Keep old, unscoped retry receipts readable.
+    const hash=sha256(canonicalJson({action:'undo_turn',base_revision:payload.base_revision??null,
+      ...(payload.scope==null ? {} : {scope,branch_id:payload.branch_id??null})}));
+    const replay=()=>this.#navigationReplay(ownerId,sessionId,requestId,hash,'undo');
+    const story=await this.get(ownerId,sessionId);
+    if (await replay()) return this.get(ownerId,sessionId);
+    if ((payload.branch_id!=null && payload.branch_id!==story.current_branch_id) ||
+        (payload.base_revision!=null && payload.base_revision!==story.revision))
+      throw new HttpError(409,'story_revision_conflict','故事已更新，请刷新后再撤回。');
+    const target=await resolveTurnUndoTarget(this.db,ownerId,story,scope);
+    const targetId=target.peer ? 'transfer:'+randomUUID() : target.targetTurnId;
+    function entry(story,plan,requestId) {
+      const restored=JSON.parse(plan.baseRev.state_json);
+      if (!plan.change) {
+        restored.turn_navigation={version:1,active_turn_id:plan.nextActiveTurnId,active_turn_revision_id:plan.nextActiveTurnRevisionId};
+        (restored.world.messages ||= []).push({
+          id:randomUUID(),role:'assistant',type:'navigation',timestamp:now(),
+          content:'已撤回上一轮，时间、地点、事件与角色状态均已恢复。'
+        });
+      }
+      return {story,requestId,hash,restored,targetId,targetRevisionId:plan.targetRevisionId,logicalId:plan.baseRev.id};
+    }
+    const entries=[entry(story,target,requestId)];
+    if (target.peer) {
+      const peer=await this.get(ownerId,target.peer.session_id);
+      const head=await logicalUndoHead(this.db,ownerId,peer);
+      if (head?.id!==target.peer.id) throw transferConflict();
+      const inverse=await resolveTurnUndoTarget(this.db,ownerId,peer);
+      if (inverse.peer?.id!==target.targetRevisionId) throw transferConflict();
+      entries.push(entry(peer,inverse,randomUUID()));
+    }
+    return this.#commitNavigation(ownerId,'undo_turn',entries,replay);
+  }
+
+  async redoTurn(ownerId,sessionId,payload={}) {
+    const {request_id:requestId,base_revision:base,branch_id:branch}=payload||{};
+    if(typeof requestId!=='string'||!requestId.trim()||requestId.length>200||
+       !Number.isSafeInteger(base)||base<0||typeof branch!=='string'||!branch){
+      throw new HttpError(400,'redo_request_invalid','请从当前故事恢复撤回的操作。');
+    }
+    const hash=sha256(canonicalJson({action:'redo_turn',base_revision:base,branch_id:branch}));
+    const replay=()=>this.#navigationReplay(ownerId,sessionId,requestId,hash,'redo');
+    const story=await this.get(ownerId,sessionId);
+    if (await replay()) return this.get(ownerId,sessionId);
+    if (base!==story.revision || branch!==story.current_branch_id)
+      throw new HttpError(409,'story_revision_conflict','故事已更新，已保留最新进度。');
+    const entry=async (story,requestId,pairId) => {
+      const head=await this.db.get('SELECT kind FROM session_revisions WHERE id=? AND session_id=? AND branch_id=?',
+        [story.current_revision_id,story.id,story.current_branch_id]);
+      const target=await turnRedoTarget(this.db,ownerId,story,head?.kind);
+      if (pairId && target?.target_turn_id!==pairId) throw transferConflict();
+      if (!target?.logical_id) throw new HttpError(409,'no_redo_turn','当前没有可恢复的撤回操作。');
+      const snapshot=await this.db.get('SELECT state_json FROM session_revisions WHERE id=? AND session_id=? AND branch_id=?',
+        [target.snapshot_id,story.id,story.current_branch_id]);
+      if (!snapshot) throw new HttpError(409,'story_revision_conflict','故事已更新，请重新打开。');
+      return {story,requestId,hash,restored:JSON.parse(snapshot.state_json),
+        targetId:target.target_turn_id,targetRevisionId:target.target_turn_revision_id,logicalId:target.logical_id,
+        paired:['character_transfer','manual_edit'].includes(target.target_kind) && target.target_turn_id.startsWith('transfer:')};
+    };
+    const first=await entry(story,requestId);
+    const entries=[first];
+    if (first.paired) {
+      const peer=await this.db.get(`SELECT u.story_id FROM story_turn_undo_receipts u
+        JOIN sessions s ON s.id=u.story_id AND s.owner_id=u.owner_id AND s.deleted_at IS NULL
+        WHERE u.owner_id=? AND u.target_turn_id=? AND u.story_id<>? LIMIT 1`,[ownerId,first.targetId,sessionId]);
+      if (!peer) throw transferConflict();
+      entries.push(await entry(await this.get(ownerId,peer.story_id),randomUUID(),first.targetId));
+    }
+    return this.#commitNavigation(ownerId,'redo_turn',entries,replay);
   }
 
   async edit(ownerId,sessionId,payload,internal={}) {
     const story=await this.get(ownerId,sessionId);
+    if(internal.expectedRevisionId && internal.expectedRevisionId!==story.current_revision_id)throw new HttpError(409,'card_revision_conflict','当前存档分支已变化，请重新预览。');
     if(internal.actionId&&story.state.world.messages?.some((message)=>message.assistant_action_id===internal.actionId))return story;
     if(!Number.isSafeInteger(payload.base_revision)||payload.base_revision<0)throw new HttpError(400,'story_revision_invalid','base_revision 必须是非负安全整数。');
     if(payload.base_revision!==story.revision)throw new HttpError(409,'story_revision_conflict','故事已更新，请刷新后编辑。');
     const target=String(payload.target||'');
     const patch=payload.patch;
     if(!patch||typeof patch!=='object'||Array.isArray(patch)||Buffer.byteLength(JSON.stringify(patch))>2*1024*1024)throw new HttpError(400,'story_edit_invalid','编辑内容必须是 2 MiB 以内的对象。');
+    if (target==='source_book') {
+      const updated=await switchStoryBook({db:this.db,library:this.library,ownerId,story,patch,
+        readChapter:this.#documentChapter.bind(this),createWindow,
+        commit:state=>this.commitPreparedRevision(ownerId,story,state,{kind:'switch_book'})});
+      return payload.compact===true ? {id:updated.id,document_id:updated.document_id,revision:updated.revision} : updated;
+    }
     const next=clone(story.state);
     const pendingObservationIds=[];
     const editFieldDiff=[];
@@ -2520,18 +3265,21 @@ export class StoryService {
       if(!internal.characterRuntime||!Array.isArray(patch.characters))throw new HttpError(400,'character_runtime_invalid','角色准备结果无效。');
       for(const card of patch.characters){
         const index=next.world.characters.findIndex((item)=>String(item.id)===String(card.id));
-        if(index<0||missingCharacterProfile(card).length)throw new HttpError(422,'character_profile_incomplete','角色完整资料未准备好。');
+        if(index<0)throw new HttpError(422,'character_identity_mismatch','角色已不在名册。');
         const previous=next.world.characters[index];
+        const fieldLocks=effectiveCharacterFieldLocks(previous,story.current_branch_id);
+        if(missingRuntimeProfile(card,fieldLocks).length)throw new HttpError(422,'character_profile_incomplete','角色仍有缺项，请继续补充。');
         if(String(previous.fixed?.name)!==String(card.fixed?.name))throw new HttpError(422,'character_identity_mismatch','角色姓名不一致。');
         const character=clone(previous);
-        const variable={...card.variable};
+        const variable=changedRecordValues(previous.variable,card.variable);
         for(const key of ['memories','possibilities','development','intimacy','relationship','effects'])delete variable[key];
-        const temporary={...card.temporary};
+        if(variable.clothing && typeof variable.clothing==='object') variable.clothing=changedRecordValues(previous.variable?.clothing,variable.clothing);
+        const temporary=changedRecordValues(previous.temporary,card.temporary);
         delete temporary.effects;delete temporary.scheduleExceptions;
+        if(temporary.pose && typeof temporary.pose==='object') temporary.pose=changedRecordValues(previous.temporary?.pose,temporary.pose);
         const fixed=changedRecordValues(previous.fixed||{},card.fixed);
         const applied=applyCharacterStatePatch(character,{fixed,temporary,variable},{knownFrom:patchKnownFrom(next),branchId:story.current_branch_id,origin:'generation',certainty:'inferred',rationale:'按用户授权，依据既有身份和当前世界完成角色实例设定；并非原作明确事实。'});
         if(!applied.valid)throw new HttpError(422,'character_profile_invalid','准备结果不符合角色卡结构。');
-        const fieldLocks=effectiveCharacterFieldLocks(previous,story.current_branch_id);
         applyCharacterFieldLocks(previous,character,fieldLocks);
         character.location=clone(card.location||card.temporary?.location||next.world.location);
         character.present=previous.present!==false;
@@ -2565,8 +3313,13 @@ export class StoryService {
         if(first==='variable'&&String(patch.path?.[1]||'')==='relationship'){
           const metric=String(patch.path?.[2]||'');
           const value=Number(patch.value);
-          const bounds={affection:[-100,100],trust:[0,100],familiarity:[0,100]}[metric];
+          const bounds={affection:[-100,100],trust:[0,100],familiarity:[0,100],obedience:[-100,100]}[metric];
           if(bounds&&(!Number.isInteger(value)||value<bounds[0]||value>bounds[1]))throw new HttpError(422,'relationship_value_out_of_range',`${metric} 必须是 ${bounds[0]} 到 ${bounds[1]} 之间的整数。`);
+          if(metric==='obedience'&&patch.path.length===3){
+            character.variable||={};
+            character.variable.relationship=normalizeRelationship(character.variable.relationship);
+            character.variable.relationship.obedience??=0;
+          }
         }
         root=character;
       }else throw new HttpError(400,'numeric_scope_invalid','数值修改范围必须是 player、character 或 world。');
@@ -2580,6 +3333,11 @@ export class StoryService {
       if(!characterId)throw new HttpError(400,'character_id_required','请指定要移出的角色编号。');
       const index=next.world.characters.findIndex((item)=>String(item.id)===characterId);
       if(index<0)throw new HttpError(404,'character_not_found','要移出的角色不在当前名册中。');
+      if (Object.keys(patch).some(key => key !== 'detach_references') ||
+          (Object.hasOwn(patch, 'detach_references') && typeof patch.detach_references !== 'boolean')) {
+        throw new HttpError(400,'character_removal_patch_invalid','删除角色仅接受是否解除关联。');
+      }
+      if (patch.detach_references === true) detachRosterReferences(next.world, next.world.characters[index]);
       const references=characterRemovalReferences(next.world,characterId);
       if(references.length)throw new HttpError(409,'character_referenced',`角色仍被存档资料引用：${references.map((item)=>item.path).join('、')}。请先修正这些引用，再移出角色。`,{character_id:characterId,references});
       if(String(next.world.player?.character_id||'')===characterId){
@@ -2587,6 +3345,7 @@ export class StoryService {
         editFieldDiff.push({path:'player.character_id',before:characterId,after:null});
       }
       const removed=next.world.characters.splice(index,1)[0];
+      for (const prefix of ['character:', 'personal:']) delete next.world.memoryCompression?.scopes?.[prefix + characterId];
       editFieldDiff.push({path:'character_removed',character_id:characterId,name:removed.fixed?.name||removed.name||characterId});
       next.world.known_character_ids=(next.world.known_character_ids||[]).filter((id)=>String(id)!==characterId);
     }else if(target==='add_character'||target==='refresh_character'){
@@ -2613,9 +3372,10 @@ export class StoryService {
       }
       if(target==='add_character'){
         added.present=patch.present!==false;
-        if(added.temporary)added.temporary.present=added.present;
-        added.sceneParticipation=clone(patch.sceneParticipation??{mode:added.present?'local':'none'});
-        added.location=clone(added.location||added.temporary?.location||next.world.location);
+        added.temporary ||= {};
+        added.temporary.present=added.present;
+        placeNewRosterCharacter(next.world,added);
+        if(patch.sceneParticipation?.mode==='remote')added.sceneParticipation={mode:'remote'};
         next.world.characters.push(added);
       }
       if(artifact.data.extra?.chuanshu?.instance_active){
@@ -2634,17 +3394,57 @@ export class StoryService {
       if(characterId)synchronizeStoryLocations(next.world,{bindToCharacter:true});
       editFieldDiff.push({path:'player.character_id',before:previous||null,after:characterId||null});
     }else if(target==='player'){
-      const allowed=new Set(['name','role','background','behavior','pose','location','clothing']);
+      const allowed=new Set(['name','role','background','situation','behavior','pose','location','clothing','field_locks']);
       if(Object.keys(patch).some((key)=>!allowed.has(key)))throw new HttpError(400,'player_edit_field_invalid','玩家编辑包含不支持的字段。');
-      next.world.player={...next.world.player,...clone(patch)};
-      const bound=next.world.characters.find((item)=>String(item.id)===String(next.world.player.character_id||''));
-      if(bound){const applied=applyCharacterStatePatch(bound,{...(patch.behavior!=null||patch.pose?{temporary:{...(patch.behavior!=null?{behavior:patch.behavior}:{}),...(patch.pose?{pose:patch.pose}:{})}}:{}),...(patch.clothing?{variable:{clothing:patch.clothing}}:{})},{knownFrom:patchKnownFrom(next),branchId:story.current_branch_id,origin:'user',certainty:'user'});if(!applied.valid)throw new HttpError(400,'player_state_invalid','玩家状态无效。');}
+      const { field_locks: lockPatch, ...values } = clone(patch);
+      if (Object.hasOwn(values,'situation')) values.situation=playerSituation(values.situation);
+      if (Object.hasOwn(patch,'field_locks') && (!lockPatch || typeof lockPatch !== 'object' || Array.isArray(lockPatch) ||
+        Object.entries(lockPatch).some(([field, locked]) => (field !== 'situation' && !Object.hasOwn(PLAYER_FIELD_CHARACTER_PATHS,field)) || typeof locked !== 'boolean'))) {
+        throw new HttpError(400,'player_field_locks_invalid','玩家字段锁只能修改玩家资料、情境、行为、分项姿态或衣装，值必须是布尔值。');
+      }
       if(patch.clothing&&!validateCharacterClothingPatch(patch.clothing).valid)throw new HttpError(400,'player_clothing_invalid','玩家衣装字段无效。');
+      const priorPlayer = next.world.player || {};
+      next.world.player={...priorPlayer,...values};
+      for (const field of ['pose','clothing']) {
+        if (values[field] && typeof values[field] === 'object' && !Array.isArray(values[field])) {
+          next.world.player[field] = { ...priorPlayer[field], ...values[field] };
+        }
+      }
+      const bound=next.world.characters.find((item)=>String(item.id)===String(next.world.player.character_id||''));
+      if (bound) {
+        if (Object.hasOwn(lockPatch || {}, 'situation')) {
+          const locks = { ...priorPlayer.field_locks };
+          if (lockPatch.situation) locks.situation = true;
+          else delete locks.situation;
+          next.world.player.field_locks = locks;
+          delete lockPatch.situation;
+        }
+        const temporary = Object.fromEntries(Object.entries(values).filter(([key, value]) => ['behavior','pose'].includes(key) && value != null));
+        const characterPatch = { ...(Object.keys(temporary).length ? { temporary } : {}), ...(values.clothing ? { variable:{clothing:values.clothing} } : {}) };
+        const applied = applyCharacterStatePatch(bound,characterPatch,{knownFrom:patchKnownFrom(next),branchId:story.current_branch_id,origin:'user',certainty:'user'});
+        if(!applied.valid)throw new HttpError(400,'player_state_invalid','玩家状态无效。');
+        if (Object.keys(lockPatch || {}).some(field => PLAYER_FIELD_CHARACTER_PATHS[field].startsWith('fixed.'))) {
+          throw new HttpError(400,'player_bound_profile_lock','绑定角色的固定资料请在角色卡中加锁。');
+        }
+        const existingLocks = bound.extra?.chuanshu?.field_locks || {};
+        const changedLocks = Object.fromEntries(applied.changed_paths.filter(path => PLAYER_CARD_LOCKS.has(path)).map(path => [path, existingLocks[path]?.locked === true]));
+        const requestedLocks = Object.fromEntries(Object.entries(lockPatch || {}).map(([field, locked]) => [PLAYER_FIELD_CHARACTER_PATHS[field],locked]));
+        if (Object.keys(changedLocks).length || Object.keys(requestedLocks).length) {
+          updateCharacterFieldLocks(bound,[],{...changedLocks,...requestedLocks},story.current_revision_id,{player:true});
+        }
+      } else if (lockPatch) {
+        const locks = { ...priorPlayer.field_locks };
+        for (const [field, locked] of Object.entries(lockPatch)) {
+          if (locked) locks[field] = true;
+          else delete locks[field];
+        }
+        next.world.player.field_locks = locks;
+      }
       if(patch.location!=null){next.world.location=canonicalStoryLocationValue(locationValue(patch.location,next.world.location),next.world.locationRegistry||[]);next.world.location_initialized=true;}
       if(Object.hasOwn(patch,'location')&&next.world.locationRegistry?.length&&!next.world.locationRegistry.some((entry)=>sameScene(next.world.location,entry,next.world.useSceneIds!==false,next.world.locationRegistry)))throw new HttpError(422,'unknown_location','玩家位置不在已知地点库中。');
       next.world.player.location=clone(next.world.location);
     }else if(target==='world'){
-      const allowed=new Set(['background','prompt','assistant_prompt','assistant_settings','assistant_threads','generationStrategy','skills','worldbook','calendar','locationRegistry','spatialLinks','schedules','decisionCards','events','memoryConfig','memories','records','eventJumpState','eventStoryState','location','time','initialTime','elapsed_minutes','timeNote']);
+      const allowed=new Set(['background','prompt','textStyle','assistant_prompt','assistant_settings','assistant_threads','generationStrategy','skills','worldbook','calendar','locationRegistry','spatialLinks','schedules','decisionCards','events','memoryConfig','memories','records','eventJumpState','eventStoryState','location','time','initialTime','elapsed_minutes','timeNote']);
       if(Object.keys(patch).some((key)=>!allowed.has(key)))throw new HttpError(400,'world_edit_field_invalid','世界编辑包含不支持的字段。');
       if(Object.hasOwn(patch,'memoryConfig')&&patch.memoryConfig?.auto_compress)validateAutoCompressConfig(patch.memoryConfig.auto_compress);
       if(Object.hasOwn(patch,'prompt')&&(typeof patch.prompt!=='string'||patch.prompt.length>12000))throw new HttpError(400,'world_prompt_invalid','当前故事提示词最多12000字符。');
@@ -2656,6 +3456,7 @@ export class StoryService {
       try{next.world.locationRegistry=normalizeStoryLocationRegistry(previousRegistry);}catch{next.world.locationRegistry=previousRegistry;}
       canonicalizeStoryLocationReferences(next.world);
       next.world={...next.world,...clone(patch)};
+      if (Object.hasOwn(patch,'textStyle')) next.world.textStyle = await normalizeStoryStyle(this.db, ownerId, patch.textStyle);
       const registryInput=Object.hasOwn(patch,'locationRegistry')?next.world.locationRegistry:(next.world.locationRegistry===undefined?[]:next.world.locationRegistry);
       const normalizedRegistry=normalizeStoryLocationRegistry(registryInput);
       assertLocationLocksPreserved(previousRegistry, normalizedRegistry, 'world_edit');
@@ -2670,7 +3471,13 @@ export class StoryService {
         }
       }
       next.world.locationRegistry=normalizedRegistry;
-      if(patch.location!=null){next.world.location=canonicalStoryLocationValue(locationValue(patch.location,next.world.location),next.world.locationRegistry);next.world.location_initialized=true;}
+      if(patch.location!=null){
+        const location=canonicalStoryLocationValue(locationValue(patch.location,next.world.location),next.world.locationRegistry);
+        const rosterDestination=location.path.length&&next.world.characters.some(character=>sameScene(characterLocation(character),location,next.world.useSceneIds!==false));
+        next.world.location=rosterDestination&&next.world.locationRegistry.length&&!next.world.locationRegistry.some(entry=>sameScene(location,entry,next.world.useSceneIds!==false,next.world.locationRegistry))
+          ? validateStoryLocation({path:location.path},next.world,true) : location;
+        next.world.location_initialized=true;
+      }
       canonicalizeStoryLocationReferences(next.world);
       if(!validateLocationRegistry(next.world.locationRegistry||[]).valid)throw new HttpError(422,'location_registry_invalid','地点库无效，编辑没有提交。');
       if(!validateSpatialLinks(next.world.spatialLinks||[],next.world.locationRegistry||[]).valid)throw new HttpError(422,'spatial_links_invalid','空间连接无效，编辑没有提交。');
@@ -2686,7 +3493,7 @@ export class StoryService {
         if(next.world.characters.filter(c=>isActiveTemporaryNpc(c)&&!c.temporaryNpc.pinned).length>=12)throw new HttpError(422,'npc_limit','每个故事最多同时保留 12 名临时 NPC。');
         const location=patch.location?canonicalStoryLocationValue(locationValue(patch.location,next.world.location),next.world.locationRegistry||[]):clone(next.world.location);
         if(next.world.locationRegistry?.length&&!next.world.locationRegistry.some((entry)=>sameScene(location,entry,next.world.useSceneIds!==false,next.world.locationRegistry)))throw new HttpError(422,'unknown_location','临时 NPC 位置不在地点库中。');
-        next.world.characters.push({id:`npc_${randomUUID()}`,fixed:{name,role,description},temporary:{behavior:'等待与玩家互动',expression:'',psychology:''},variable:{relationship:{affection:0,trust:0,familiarity:0},memories:[]},location,present:true,sceneParticipation:{mode:'local'},temporaryNpc:{status:'active',createdTurn:Number(next.world.turn)||0,remainingTurns:5,provenance:{created_by:'user'}}});
+        next.world.characters.push({id:`npc_${randomUUID()}`,fixed:{name,role,description},temporary:{behavior:'等待与玩家互动',expression:'',psychology:''},variable:{relationship:{affection:0,trust:0,familiarity:0},memories:[]},location,present:true,sceneParticipation:{mode:'local'},temporaryNpc:{status:'active',createdTurn:Number(next.world.turn)||0,remainingTurns:TEMPORARY_NPC_GRACE_TURNS,provenance:{created_by:'user'}}});
         supplementNpc(next.world.characters.at(-1),patch,{created_by:'user'});
       }else if(['dismiss','pin','unpin','update'].includes(operation)){
         const id=String(payload.character_id||'');
@@ -2695,8 +3502,7 @@ export class StoryService {
         if(operation==='update')supplementNpc(character,patch,{created_by:'user'});
         else if(operation==='pin'||operation==='unpin'){
           character.temporaryNpc.pinned=operation==='pin';
-          character.temporaryNpc.remainingTurns=5;
-          if(!inStoryCast(character,next.world))character.temporaryNpc.status='expired';
+          character.temporaryNpc.remainingTurns=TEMPORARY_NPC_GRACE_TURNS;
         }else{
           if(character.temporaryNpc.pinned)throw new HttpError(409,'npc_pinned','请先取消固定。');
           character.temporaryNpc.status='dismissed';character.temporaryNpc.dismissedTurn=(Number(next.world.turn)||0)+1;character.present=false;
@@ -2713,7 +3519,7 @@ export class StoryService {
         if(String(inference.job_id||'').length<8||!inferenceRangeMatches(next,inference.source_range||{}))throw new HttpError(409,'inference_source_changed','候选来源不再是当前已解锁原文窗口；没有应用。');
         const window=next.cursor?.active_window;
         if(typeof window?.text!=='string'||Array.from(window.text).length!==Number(inference.source_range.end)-Number(inference.source_range.start))throw new HttpError(409,'inference_source_changed','当前原文窗口长度与候选来源不符；没有应用。');
-        const currentView=projectCharacterAtSource(character,{chapter_index:Number(next.cursor?.chapter_index||0),active_end:Number(window.consumption_range?.end??next.cursor?.next_offset??0),document_revision:next.source_binding?.document_revision},{audience:'story_reader',sourceRevision:next.source_binding?.document_revision,branchId:story.current_branch_id,requireKnown:false});
+        const currentView=projectCharacterAtSource(character,storyMemoryCursor(story,{chapter_index:Number(next.cursor?.chapter_index||0),active_end:Number(window.consumption_range?.end??next.cursor?.next_offset??0),document_revision:next.source_binding?.document_revision}),{audience:'story_reader',sourceRevision:next.source_binding?.document_revision,branchId:story.current_branch_id,requireKnown:false});
         const unavailable=(currentView?.unavailable_paths||[]).find((item)=>item.path===field||field.startsWith(`${item.path}.`));
         if(unavailable)throw new HttpError(409,unavailable.status==='future'?'inference_field_future':'inference_field_unverified',unavailable.status==='future'?'该字段已有未来时点资料，当前不能应用。':'该字段已有无法核实的旧资料，当前不能应用。');
         const currentValue=valueAtPath(currentView,field);
@@ -2771,6 +3577,13 @@ export class StoryService {
       if(Object.hasOwn(desiredVariable,'possibilities')){
         const rows=normalizePossibilities(desiredVariable.possibilities);
         const before=character.variable?.possibilities||[];
+        const previousById=new Map(before.map(row=>[row.id,row]));
+        for (const row of rows) {
+          const prior=previousById.get(row.id);
+          // Editing a rule cannot replay a turn or change its source boundary.
+          for (const key of ['last_turn_id','known_from','branch_id'])
+            if (prior && Object.hasOwn(prior,key)) row[key]=clone(prior[key]);
+        }
         if(!sameValue(before,rows)){
           character.variable ??= {};
           character.variable.possibilities=rows;
@@ -2821,9 +3634,10 @@ export class StoryService {
         for(const item of observations.slice(beforeCount))pendingObservationIds.push(String(item.id));
       }
       if(Object.hasOwn(patch.variable||{},'memories')){
-        const visible=projectCharacterAtSource(character,{chapter_index:Number(next.cursor?.chapter_index||0),active_end:Number(next.cursor?.active_window?.consumption_range?.end??next.cursor?.next_offset??0),document_revision:next.source_binding?.document_revision},{audience:'story_reader',sourceRevision:next.source_binding?.document_revision,branchId:story.current_branch_id,requireKnown:false});
+        const visible=projectCharacterAtSource(character,storyMemoryCursor(story,{chapter_index:Number(next.cursor?.chapter_index||0),active_end:Number(next.cursor?.active_window?.consumption_range?.end??next.cursor?.next_offset??0),document_revision:next.source_binding?.document_revision}),{audience:'story_reader',sourceRevision:next.source_binding?.document_revision,branchId:story.current_branch_id,requireKnown:false});
         const beforeCount=character.extra?.chuanshu?.character_state?.observations?.length||0;
-        applyManualMemoryList(character,patch.variable.memories,visible?.variable?.memories||[],patchKnownFrom(next),story.current_branch_id,null);
+        const knownFrom={...patchKnownFrom(next),offset:Number(next.cursor?.next_offset??next.cursor?.active_window?.consumption_range?.start??0),basis:'manual'};
+        applyManualMemoryList(character,patch.variable.memories,visible?.variable?.memories||[],knownFrom,story.current_branch_id,null);
         editFieldDiff.push({path:'variable.memories',before:(visible?.variable?.memories||[]).map((item)=>({id:item.id,text:item.text})),after:(character.variable?.memories||[]).map((item)=>({id:item.id,text:item.text}))});
         const observations=character.extra?.chuanshu?.character_state?.observations||[];
         for(const item of observations.slice(beforeCount))pendingObservationIds.push(String(item.id));
@@ -2868,7 +3682,7 @@ export class StoryService {
         if(observation)pendingObservationIds.push(String(observation.id));
         editFieldDiff.push({path:'location',before:clone(story.state.world.characters.find((item)=>String(item.id)===id)?.location??null),after:clone(character.location)});
       }
-      updateCharacterFieldLocks(character,userChangedPaths,patch.field_locks,story.current_revision_id);
+      updateCharacterFieldLocks(character,userChangedPaths,patch.field_locks,story.current_revision_id,{player:String(next.world.player?.character_id||'')===id});
     }else if(target==='assistant_clear'){
       const threadId=String(patch?.thread_id||'main');
       if(threadId!=='main'&&!(next.world.assistant_threads||[]).some((thread)=>String(thread.id||thread.thread_id||thread)===threadId))throw new HttpError(404,'unknown_assistant_thread','指定的对话线程不存在。');
@@ -2883,6 +3697,16 @@ export class StoryService {
       if(!rememberPlaces(next.world,{patch,references:locationReferences,synchronize:synchronizeLocationPathReferences}))throw new HttpError(409,'place_missing','这条地点记录已过期。');
       editFieldDiff.push({path:'world.placeMemory',before:clone(story.state.world.placeMemory||null),after:clone(next.world.placeMemory)});
     }else if(target==='settings'){
+      if(patch.thinking_effort!=null)next.settings.thinking_effort=storyEffort(patch.thinking_effort);
+      if(patch.advance_mode!=null) {
+        if(!['auto','codepoints'].includes(patch.advance_mode)) throw new HttpError(400,'advance_policy_invalid','请选择按步长或按码点推进。');
+        next.settings.advance_mode=patch.advance_mode;
+      }
+      if(patch.model_source_window_chars!=null) {
+        const chars=Number(patch.model_source_window_chars);
+        if(!Number.isSafeInteger(chars)||chars<0||(chars>0&&chars<50)||chars>20000) throw new HttpError(400,'model_source_window_size_invalid','模型原文窗口可设为 0，或 50 到 20,000 个码点。');
+        next.settings.model_source_window_chars=chars||DEFAULT_MODEL_SOURCE_WINDOW_CHARS;
+      }
       if(patch.step_mode!=null) next.settings.step_mode = patch.step_mode === 'paragraphs' ? 'paragraphs' : 'chars';
       if(patch.advance_chars!=null) {
         const chars = Number(patch.advance_chars);
@@ -2893,6 +3717,12 @@ export class StoryService {
         const paras = Number(patch.advance_paragraphs);
         if(!Number.isSafeInteger(paras) || paras < 1 || paras > 50) throw new HttpError(400, 'advance_paragraphs_invalid', '推进段落步长必须在 1 到 50 之间。');
         next.settings.advance_paragraphs = paras;
+      }
+      if(!next.cursor.chapter_end && ['step_mode','advance_chars','advance_paragraphs'].some(key=>next.settings[key]!==story.state.settings[key])){
+        const range=next.cursor.active_window?.consumption_range;
+        const {document,chapter}=await this.#documentChapter(ownerId,story.document_id,next.source_binding.document_revision,next.cursor.chapter_index);
+        const source={...document,source_revision:next.source_binding.document_revision,normalizer_version:next.source_binding.normalizer_version||document.normalizer_version};
+        next.cursor.active_window=createWindow(chapter,source,range?.start??next.cursor.next_offset,next.settings);
       }
       if(patch.context_budget_tokens!=null) next.settings.context_budget_tokens = Math.max(1000, Number(patch.context_budget_tokens) || 24000);
       if(patch.history_turns!=null) {
@@ -2912,7 +3742,7 @@ export class StoryService {
       rememberPlaces(next.world,{previous:story.state.world,references:locationReferences});
     next.generation_epoch+=1;
     next.revision=story.revision+1;
-    next.world.messages.push({id:randomUUID(),role:'assistant',type:'edit',content:internal.actionSummary?`已应用助手建议：${String(internal.actionSummary).slice(0,500)}`:`已保存 ${target} 状态编辑。`,timestamp:now(),...(editFieldDiff.length?{field_diff:editFieldDiff}:{}),...(target==='character'&&payload.character_id?{character_id:String(payload.character_id)}:{}),...(internal.actionId?{assistant_action_id:internal.actionId}:{}),...(internal.actionMetadata&&typeof internal.actionMetadata==='object'?structuredClone(internal.actionMetadata):{})});
+    next.world.messages.push({id:randomUUID(),role:'assistant',type:'edit',content:internal.actionSummary?`已应用助手建议：${String(internal.actionSummary).slice(0,500)}`:target==='remove_character'?`已从本档删除角色「${editFieldDiff.at(-1).name}」。`:`已保存 ${target} 状态编辑。`,timestamp:now(),...(editFieldDiff.length?{field_diff:editFieldDiff}:{}),...(target==='character'&&payload.character_id?{character_id:String(payload.character_id)}:{}),...(internal.actionId?{assistant_action_id:internal.actionId}:{}),...(internal.actionMetadata&&typeof internal.actionMetadata==='object'?structuredClone(internal.actionMetadata):{})});
     let receiptStatement=null;
     let revisionId=randomUUID();
     if(internal.assistantReceipt){
@@ -3087,7 +3917,7 @@ export class StoryService {
     for(const c of state.world.characters){
       const meta=c.extra?.chuanshu||{};
       if(c.temporaryNpc && !c.temporaryNpc.pinned && !(meta.followed && isActiveTemporaryNpc(c)))continue;
-      const view=projectCharacterAtSource(c,{...point,active_end:point.offset},{audience:'story_reader',requireKnown:false,
+      const view=projectCharacterAtSource(c,storyMemoryCursor(story,{...point,active_end:point.offset}),{audience:'story_reader',requireKnown:false,
         sourceRevision:point.document_revision,branchId:story.current_branch_id});
       if(!view)continue;
       cast.push({c,view,label:{id:String(c.id),name:view.fixed.name,role:view.fixed.role||'',
@@ -3116,7 +3946,7 @@ export class StoryService {
       names.add(norm(name));
       const variable=clone(card.variable||{});
       const temporary=clone(card.temporary||{});
-      for(const field of ['residentLocation','effects','sceneActivity','development'])delete variable[field];
+      for(const field of ['effects','sceneActivity','development'])delete variable[field];
       delete temporary.effects;delete temporary.scheduleExceptions;
       variable.memories=(Array.isArray(variable.memories)?variable.memories:[]).map(item=>({
         id:randomUUID(),source:'manual',text:String(item?.text??item?.content??(typeof item==='string'?item:'')).trim()
@@ -3124,9 +3954,17 @@ export class StoryService {
       variable.possibilities=normalizePossibilities(variable.possibilities||[]);
       const addedInstanceId=randomUUID();
       const added={id:addedInstanceId,fixed:{...clone(card.fixed),name},variable,
-        temporary:{...temporary,location:clone(world.location),present:true},
-        present:true,location:clone(world.location),sceneParticipation:{mode:'local'},
+        temporary:{...temporary,present:true},present:true,location:clone(card.location),
         extra:{chuanshu:{workspace_origin:origin,instance_id:addedInstanceId,instance_active:true,profile_prepared:true}}};
+      // A home is part of the reusable card. Keep its readable path (also
+      // an explicit empty one), without importing another story's registry IDs.
+      if(variable.residentLocation && typeof variable.residentLocation==='object') {
+        const home=variable.residentLocation;
+        const path=Array.isArray(home.path)?home.path:Array.isArray(home)?home:[];
+        const label=String(home.label || home.name || '').trim();
+        variable.residentLocation={path:path.length?path:label?[label]:[]};
+      }
+      placeNewRosterCharacter(world,added);
       const locks=effectiveCharacterFieldLocks(card,branchId);
       updateCharacterFieldLocks(added,Object.keys(locks).filter(k=>locks[k]?.locked&&!k.endsWith('.location')),null,revisionId);
       world.characters.push(added);
@@ -3209,20 +4047,30 @@ export class StoryService {
       if(pending.length)throw new HttpError(409,'transfer_referenced','来源存档还有关联的日程或事件，请先解除关联再引渡。');
     }
     originState.generation_epoch+=1;
-    const statements=this.#preparedStatements(ownerId,source,originState,'manual_edit',randomUUID());
+    const outgoingId=randomUUID();
+    originState.transfer_peer_revision_id=revisionId;
+    next.transfer_peer_revision_id=outgoingId;
+    const statements=this.#preparedStatements(ownerId,source,originState,'character_transfer',outgoingId);
     try{
-      const story=await this.commitPreparedRevision(ownerId,target,next,{revisionId,statements});
+      const story=await this.commitPreparedRevision(ownerId,target,next,{kind:'character_transfer',revisionId,statements});
       return {story,imported};
     }catch(error){if(error.code==='story_revision_conflict')throw conflict();throw error;}
   }
 
   async shiftSource(ownerId,sessionId,payload) {
     const story=await this.get(ownerId,sessionId);
-    const {unit,delta}=payload;
-    if(!['paragraphs','codepoints'].includes(unit)||!Number.isSafeInteger(delta)||!delta)
-      throw new HttpError(400,'source_shift_invalid','请选择段或码点，并输入非零整数。');
+    let {unit,delta}=payload;
+    if(!['rounds','paragraphs','codepoints'].includes(unit)||!Number.isSafeInteger(delta)||!delta)
+      throw new HttpError(400,'source_shift_invalid','请选择轮、段或码点，并输入非零整数。');
     if(payload.base_revision!==story.revision||payload.branch_id!==story.current_branch_id)
       throw new HttpError(409,'story_revision_conflict','原文位置已更新，请核对后再调整。');
+    if(unit==='rounds'){
+      const {step_mode,advance_paragraphs,advance_chars}=story.state.settings;
+      const paragraphs=step_mode==='paragraphs';
+      unit=paragraphs?'paragraphs':'codepoints';
+      delta*=paragraphs?(Number(advance_paragraphs)||1):(Number(advance_chars)||DEFAULT_SOURCE_WINDOW_CHARS);
+      if(!Number.isSafeInteger(delta))throw new HttpError(400,'source_shift_invalid','推进轮数超出范围。');
+    }
     const {cursor,source_binding:binding}=story.state;
     const current=this.#windowFor(story.state,false)?.consumption_range;
     if(!current)throw new HttpError(409,'source_window_empty','当前没有可定位的原文。');
@@ -3287,6 +4135,7 @@ export class StoryService {
           expectChanges: 1
         },
         { sql: 'UPDATE sessions SET current_revision_id=?,generation_epoch=?,updated_at=? WHERE id=? AND owner_id=? AND current_revision_id=? AND current_branch_id=? AND generation_epoch=? AND deleted_at IS NULL', params: [revisionId, Number(nextState.generation_epoch || 0), stamp, story.id, ownerId, story.current_revision_id, story.current_branch_id, Number(story.state?.generation_epoch || 0)], expectChanges: 1 },
+        ...bookBindingWrite(ownerId,story,nextState,revisionId)
     ];
   }
 
@@ -3337,6 +4186,7 @@ export class StoryService {
         {sql:'INSERT INTO session_revisions(id,session_id,branch_id,revision,parent_revision_id,kind,state_json,canonical_hash,created_at) SELECT ?,?,?,?,?,?,?,?,? WHERE '+insertGuardSql,
         params:[id,story.id,branch,state.revision,story.current_revision_id,kind,stateJson,stateHash,stamp,...insertGuardParams],expectChanges:1},
         {sql:'UPDATE sessions SET current_revision_id=?,current_branch_id=?,generation_epoch=?,updated_at=? WHERE id=? AND owner_id=? AND current_revision_id=? AND generation_epoch=?',params:[id,branch,state.generation_epoch,stamp,story.id,ownerId,story.current_revision_id,story.state.generation_epoch],expectChanges:1},
+        ...bookBindingWrite(ownerId,story,state,id),
         ...(receiptWrites?(Array.isArray(receiptWrites)?receiptWrites:[receiptWrites]):[])
       ]);
     } catch(error) {

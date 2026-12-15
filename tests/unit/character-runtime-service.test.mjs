@@ -257,3 +257,77 @@ test('execute rejects changed IDs, duplicate IDs, and omitted characters without
     });
   }
 });
+
+test('an existing character accepts four empty clothing slots, empty hands and no registered home in one response',async()=>{
+  const original=completeCard();
+  delete original.variable.clothing;
+  delete original.temporary.holdingItem;
+  delete original.variable.residentLocation;
+  const reply=completeCard();
+  for(const slot of ['underwear','underpants','socks','other']) reply.variable.clothing[slot]='';
+  reply.temporary.holdingItem='';
+  reply.variable.residentLocation={path:[]};
+  const story=makeStory({characters:[original]});
+  const {service,calls}=createHarness({story,candidates:[{character:reply}]});
+  await service.execute(executeJob({characters:[original],story}));
+  const card=calls.edits[0][2].patch.characters[0];
+  assert.deepEqual(card.variable.clothing,reply.variable.clothing);
+  assert.equal(card.temporary.holdingItem,'');
+  assert.deepEqual(card.variable.residentLocation,{path:[]});
+  assert.deepEqual(card.temporary.location,original.temporary.location);
+  const next=createHarness({story:makeStory({characters:[card]})});
+  assert.equal((await next.service.enqueue('owner-1',story.id,{base_revision:story.revision})).job_id,null);
+  assert.equal(calls.provider.length,1);
+  assert.equal(next.calls.snapshots.length,0);
+});
+
+test('runtime supplement requests only the remaining character and field, respecting authored fields and the first reply',async()=>{
+  const first=completeCard('one'),second=completeCard('two');
+  delete first.fixed.appearance;
+  delete first.fixed.body;
+  delete second.variable.hairStyle;
+  first.fixed.description='';
+  first.extra={chuanshu:{field_locks:{'fixed.description':{locked:true}}}};
+  first.variable.clothing.socks='';
+  const story=makeStory({characters:[first,second]});
+  const {service,calls}=createHarness({story});
+  const payloads=[];
+  service.provider.request=async req=>{
+    const payload=JSON.parse(req.messages.at(-1).content);
+    payloads.push(payload);
+    return {content:JSON.stringify({candidates:payloads.length===1?[
+      {character:{id:'two',fixed:{name:'林遥'},variable:{hairStyle:'发梢微卷'}}},
+      {character:{id:'one',fixed:{name:'林遥',appearance:'明眸',description:'不可覆盖'},variable:{clothing:{socks:'不应穿回'}}}}
+    ]:[{character:{id:'one',fixed:{name:'林遥',body:'细长匀称',appearance:'不可覆盖'}}}]})};
+  };
+  await service.execute(executeJob({characters:[first,second],story}));
+  assert.deepEqual(payloads[0].missing,[{id:'one',paths:['fixed.appearance','fixed.body']},{id:'two',paths:['variable.hairStyle']}]);
+  assert.equal(payloads.length,2);
+  assert.deepEqual(payloads[1].missing,[{id:'one',paths:['fixed.body']}]);
+  assert.deepEqual(payloads[1].characters.map(c=>c.id),['one']);
+  const cards=calls.edits[0][2].patch.characters;
+  assert.equal(cards[0].fixed.appearance,'明眸');
+  assert.equal(cards[0].fixed.description,'');
+  assert.equal(cards[0].variable.clothing.socks,'');
+  assert.equal(cards[0].fixed.body,'细长匀称');
+  assert.equal(cards[1].variable.hairStyle,'发梢微卷');
+  assert.equal(calls.edits.length,1);
+});
+
+test('a branch switch or an unknown provider result never starts an automatic supplement',async()=>{
+  for (const kind of ['branch','unknown']) {
+    const card=completeCard();delete card.fixed.body;
+    const story=makeStory({characters:[card]});
+    const {service,calls}=createHarness({story});
+    let count=0;
+    service.provider.request=async()=>{
+      count++;
+      if(kind==='unknown')throw Object.assign(new Error('unknown'),{code:'provider_result_unknown'});
+      story.current_branch_id='new-branch';
+      return {content:JSON.stringify({candidates:[{character:card}]})};
+    };
+    await assert.rejects(service.execute(executeJob({characters:[card],story})),{code:kind==='branch'?'story_revision_conflict':'provider_result_unknown'});
+    assert.equal(count,1);
+    assert.equal(calls.edits.length,0);
+  }
+});

@@ -74,4 +74,10 @@ test('same workspace accepts a replacement and preserves old chapter IDs and ori
   const pinned=await runtime.queries.retrieve(ownerId,w.id,'首段',first.document.id,8,first.document.source_revision);
   assert.equal(pinned.length,1);
   assert.equal(pinned[0].document_revision,first.document.source_revision);
+});test('多卷下载序号与连续正文章号分离，提要保留，断号不猜',()=>{
+ const text='《测试》\n作者：测试\nhttps://www.biliwenku.com\n=====\n第一卷\n=====\n第2章 1 出发\n甲\n第3章 2 归家\n乙\n=====\n第二卷\n=====\n第8章 ～前情提要～\n提要内容\n第9章 3 重逢\n丙';
+ const list=sliceDocumentChapters(text);
+ assert.deepEqual(list.map(c=>c.title),['第一卷 第1章 出发','第一卷 第2章 归家','第二卷 前情提要','第二卷 第3章 重逢']);
+ assert.deepEqual(list.map(c=>c.text),['甲','乙','提要内容','丙']);
+ assert.equal(sliceDocumentChapters(text.replace('3 重逢','5 重逢')).at(-1).title,'第9章 5 重逢');
 });

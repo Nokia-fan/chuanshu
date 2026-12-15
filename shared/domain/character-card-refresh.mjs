@@ -88,7 +88,7 @@ export function effectiveCharacterFieldLocks(previous, branchId = null) {
     latestUser.set(observation.field, observation);
   }
   for (const [path, observation] of latestUser) {
-    if (locks[path] || !Object.hasOwn(observation, 'value')) continue;
+    if (locks[path] || explicit[path]?.locked === false || !Object.hasOwn(observation, 'value')) continue;
     const current = valueAt(previous, path);
     if (current === undefined) continue;
     try {

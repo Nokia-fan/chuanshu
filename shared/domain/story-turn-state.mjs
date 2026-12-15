@@ -33,9 +33,12 @@ function adaptNestedVariable(change) {
   delete temporary.variable;
 }
 
-function normalizeClothes(clothing) {
+export function normalizeClothes(clothing) {
   if (!clothing || typeof clothing !== 'object' || Array.isArray(clothing)) return clothing;
-  return Object.fromEntries(Object.entries(clothing).map(([key,value]) => [key,value === null && CLOTHING.has(key) ? key === 'other' ? '未佩戴' : '未穿戴' : value]));
+  return Object.fromEntries(Object.entries(clothing).map(([key, value]) => {
+    const removed = value === null || (typeof value === 'string' && /^(?:无|没有|未穿戴|未佩戴|未穿|未戴|已脱下|已取下|已摘下)?$/u.test(value.trim()));
+    return [key, CLOTHING.has(key) && removed ? '' : value];
+  }));
 }
 
 /** Adapt the reference profile response into the unchanged grouped card schema. */
@@ -75,6 +78,7 @@ export function normalizeTurnState(output, {runtime = false} = {}) {
     }
     if (change.temporary && typeof change.temporary === 'object' && !Array.isArray(change.temporary)) {
       adaptNestedVariable(change);
+      if (runtime && change.temporary.holdingItem === null) change.temporary.holdingItem = '';
       if (Object.hasOwn(change.temporary, 'present')) {
         if (typeof change.temporary.present === 'boolean' && change.present === undefined) change.present = change.temporary.present;
         delete change.temporary.present;

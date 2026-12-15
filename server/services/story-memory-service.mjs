@@ -1,3 +1,4 @@
+import { storyMemoryCursor } from '../../shared/domain/story-memory-visibility.mjs';
 import { randomUUID, createHash } from 'node:crypto';
 import { HttpError } from '../http/errors.mjs';
 import { canonicalJson } from '../../shared/schema/canonical.mjs';
@@ -25,7 +26,7 @@ function assertAutoRequestCurrent(story, request) {
     throw new HttpError(409, 'auto_compress_disabled', '自动压缩已关闭，本次任务取消。');
   }
 
-  const pos = cursorPosition(story.state.cursor);
+  const pos = cursorPosition(storyMemoryCursor(story));
   for (const planned of request.planned_scopes || []) {
     const isWorld = planned.key === 'world';
     const cfg = isWorld ? autoConfig.world : autoConfig.personal;
@@ -133,7 +134,7 @@ export class StoryMemoryService {
     const derivedScopes = await this.stories.getDerivedMemoryScopes?.(storyId, story.current_branch_id, story.state.world?.memoryConfig) || {};
     const plan = planAutoCompression({
       world: story.state.world,
-      cursor: story.state.cursor,
+      cursor: storyMemoryCursor(story),
       config: autoConfig,
       derivedScopes
     });
@@ -224,7 +225,7 @@ export class StoryMemoryService {
       if (JSON.parse(prior.request_json).base_revision !== payload.base_revision) throw new HttpError(409, 'idempotency_conflict', '该请求标识已用于不同修订。');
       return { job_id: prior.id, status: prior.status };
     }
-    const sources = collectMemorySources(story.state.world, story.state.cursor).filter((source) => story.state.world.memoryCompression?.scopes?.[source.key]?.source_hash !== source.fingerprint);
+    const sources = collectMemorySources(story.state.world, storyMemoryCursor(story)).filter((source) => story.state.world.memoryCompression?.scopes?.[source.key]?.source_hash !== source.fingerprint);
     if (!sources.length) throw new HttpError(422, 'memory_compression_not_needed', '暂无需要整理的记忆：世界或单个角色需至少 8 条、共 600 字；已整理且未变化的内容不会重复生成。');
     if (chars(sources) > 60000) throw new HttpError(422, 'memory_compression_input_limit', '待整理记忆超过单次 60000 字上限，请先分批整理。');
     const profile = await this.db.get('SELECT chat_connection_id FROM workspace_ai_profiles WHERE workspace_id=?', [story.workspace_id]);

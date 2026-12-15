@@ -4,8 +4,129 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { createRuntime } from '../../server.mjs';
+import { startBrowserTestRuntime } from '../browser/fixtures/browser-runtime.mjs';
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('temporary NPC keeps its story identity through dialogue and expires five turns after leaving', async t=>{
+  const {runtime,baseUrl,cleanup}=await startBrowserTestRuntime();
+  t.after(cleanup);
+  const owner=runtime.ownerId;
+  const workspace=await runtime.library.createWorkspace(owner,{name:'临时角色期限验收'});
+  const {document}=await runtime.documents.importText(owner,workspace.id,{title:'车站对话',text:'第一章 车站\n站务员留在候车厅，窗外是一条长廊。'});
+  const connection=await runtime.connections.save(owner,{name:'模拟',provider:'test',base_url:'http://127.0.0.1:9/v1',chat_model:'test',api_key:'synthetic-only'});
+  await runtime.connections.setActive(owner,connection.id);
+  const hall={path:['车站','候车厅']};
+  const corridor={path:['车站','长廊']};
+  let story=await runtime.stories.create(owner,{workspace_id:workspace.id,document_id:document.id,world:{location:hall,location_initialized:true}});
+  const path=baseUrl+'/api/v1/stories/'+story.id;
+  const post=(route,body)=>fetch(path+route,{method:'POST',headers:{origin:baseUrl,'content-type':'application/json'},
+    body:JSON.stringify({base_revision:story.revision,branch_id:story.current_branch_id,...body})});
+  const edit=await post('/edits',{target:'temporary_npc',patch:{op:'create',name:'站务员'}});
+  assert.equal(edit.status,200,await edit.clone().text());
+  story=await edit.json();
+  const id=story.state.world.characters.find(item=>item.fixed.name==='站务员').id;
+  const actor=()=>story.state.world.characters.find(item=>item.id===id);
+  let calls=0;
+  runtime.provider.request=async({messages})=>{
+    calls++;
+    const action=messages.at(-1).content;
+    const talking=action.includes('我接着问');
+    const leaving=action.includes('我走向长廊');
+    const context=messages.map(item=>item.content).join('\n');
+    if(talking||leaving)assert.ok(context.includes('"id":"'+id+'"'),context);
+    else assert.doesNotMatch(context,/"scene_npcs":\[/u);
+    return {content:JSON.stringify({
+      narrative:talking?'站务员继续说明乘车安排。':leaving?'你走进了长廊。':'长廊里很安静。',elapsedMinutes:1,
+      ...(talking?{npcChanges:[{op:'dismiss',id}],spatialChanges:[{character_id:id,action:'none'}],replies:[{id,text:'列车还没到。'}]}:{}),
+      ...(leaving?{world:{location:corridor}}:{})
+    }),finish_reason:'stop',model:'test'};
+  };
+  async function turn(action){
+    const turnId='npc-ttl-'+(calls+1);
+    const response=await post('/turns',{action,turn_id:turnId,advance_policy:'stay'});
+    assert.equal(response.status,202,await response.clone().text());
+    const {job_id}=await response.json();
+    for(let attempt=0;attempt<200;attempt++){
+      const job=await runtime.jobs.get(owner,job_id);
+      assert.notEqual(job.status,'failed',JSON.stringify(job.error));
+      if(job.status==='ready'){
+        story=await (await fetch(path)).json();
+        return turnId;
+      }
+      await delay(25);
+    }
+    assert.fail('turn did not finish');
+  }
+  for(let round=0;round<7;round++){
+    const turnId=await turn('我接着问还有多久发车。');
+    assert.equal(actor().temporaryNpc.remainingTurns,5);
+    assert.equal(actor().present,true);
+    assert.ok(story.state.world.messages.some(m=>m.turn_id===turnId&&m.speaker_id===id));
+  }
+  await turn('我走向长廊。');
+  assert.equal(actor().temporaryNpc.remainingTurns,5);
+  assert.deepEqual(story.state.world.location.path,corridor.path);
+  for(let remaining=4;remaining>0;remaining--){
+    await turn('我查看长廊里的指示牌。');
+    assert.equal(actor().temporaryNpc.remainingTurns,remaining);
+  }
+  await turn('我继续看指示牌。');
+  assert.equal(actor(),undefined);
+  assert.equal(story.state.world.messages.filter(m=>m.retired_speaker_id===id&&m.display_name==='站务员').length,7);
+  assert.equal(calls,13);
+});
+
+test('health state survives a fresh story read and custom author rules still reach the provider', async t=>{
+  const {runtime,baseUrl,cleanup}=await startBrowserTestRuntime();
+  t.after(cleanup);
+  const owner=runtime.ownerId;
+  const workspace=await runtime.library.createWorkspace(owner,{name:'状态验收'});
+  const {document}=await runtime.documents.importText(owner,workspace.id,{title:'雨后',text:'第一章 客栈\n客栈里的旅人推开门。'});
+  const authorPrompt='保持单独的作者提示词结构。';
+  const actor={id:'guest',fixed:{name:'旅人',role:'过路人'},temporary:{location:{path:['客栈']}},variable:{}};
+  let story=await runtime.stories.create(owner,{workspace_id:workspace.id,document_id:document.id,characters:[actor],player:{name:'陆'},world:{location:{path:['客栈']},prompt:authorPrompt}});
+  const connection=await runtime.connections.save(owner,{name:'状态模拟',provider:'test',base_url:'http://127.0.0.1:9/v1',chat_model:'test',api_key:'synthetic-only'});
+  await runtime.connections.setActive(owner,connection.id);
+  let calls=0;
+  runtime.provider.request=async ({messages,localPrompt})=>{
+    assert.equal(localPrompt,authorPrompt);
+    assert.match(messages.map(message=>message.content).join('\n'),/conditionChanges/u);
+    const entry=calls++===0
+      ? {narrative:'旅人昏倒了。你被雨淋湿后得了感冒。',characterChanges:[{id:'guest',conditionChanges:{unconscious:true,injured:'手臂擦伤'}}],player:{conditionChanges:{ill:'感冒'}}}
+      : {narrative:'旅人仍未恢复意识。',replies:[{id:'guest',text:'这句回复应被丢弃。'}]};
+    return {content:JSON.stringify({...entry,elapsedMinutes:1}),finish_reason:'stop',model:'synthetic'};
+  };
+  const path=baseUrl+'/api/v1/stories/'+story.id;
+  let previousTag;
+  for (const turn of ['first','second']) {
+    const res=await fetch(path+'/turns',{method:'POST',headers:{origin:baseUrl,'content-type':'application/json'},body:JSON.stringify({turn_id:'condition-'+turn,action:'我查看旅人的情况。',advance_policy:'stay',base_revision:story.revision,branch_id:story.current_branch_id})});
+    assert.equal(res.status,202);
+    const {job_id}=await res.json();
+    let job;
+    for(let i=0;i<120;i++){
+      job=await runtime.jobs.get(owner,job_id);
+      if(['ready','failed'].includes(job.status))break;
+      await delay(30);
+    }
+    assert.equal(job.status,'ready',JSON.stringify(job.error));
+    story=await fetch(path).then(response=>response.json());
+    assert.equal(story.state.world.prompt,authorPrompt);
+    assert.equal(story.state.world.player.effects[0].label,'生病（感冒）');
+    assert.deepEqual(story.state.world.characters[0].temporary.effects.filter(effect=>effect.active).map(effect=>effect.label).sort(),['受伤（手臂擦伤）','失去意识'].sort());
+    assert.equal(story.state.world.messages.some(message=>message.type==='reply'),false);
+    const transcript=path+'/messages?limit=20&include_summary=1';
+    const cachedPage=await fetch(transcript,{headers:previousTag?{'if-none-match':previousTag}:{}});
+    assert.equal(cachedPage.status,200);
+    const tag=cachedPage.headers.get('etag');
+    assert.ok(tag&&tag!==previousTag);
+    const unchanged=await fetch(transcript,{headers:{'if-none-match':tag}});
+    assert.equal(unchanged.status,304);
+    assert.equal(await unchanged.text(),'');
+    previousTag=tag;
+  }
+  assert.equal(calls,2);
+});
 
 test('story turn rejects narrative-only analysis as invalid JSON and accepts complete JSON with length finish reason', { timeout: 30_000 }, async (t) => {
   const scratchRoot = testTempDir();
@@ -89,7 +210,9 @@ test('story turn rejects narrative-only analysis as invalid JSON and accepts com
   ];
   providerResults.unshift({...providerResults[0]}, {...providerResults[0]});
   let providerCallCount = 0;
-  runtime.provider.request = async () => {
+  let wardrobePrompt;
+  runtime.provider.request = async ({messages}) => {
+    wardrobePrompt = messages.map(message => message.content).join('\n');
     providerCallCount += 1;
     return ({
     ...providerResults.shift(), model: 'synthetic-turn-output-parsing',
@@ -215,6 +338,40 @@ test('story turn rejects narrative-only analysis as invalid JSON and accepts com
   assert.equal(refreshedZhou.extra.chuanshu.field_locks['variable.clothing.shoes'].locked, true);
   assert.equal(refreshedLin.extra.chuanshu.field_locks['variable.clothing.shoes'].locked, true);
 
+  const beforeWardrobeSequence = providerCallCount;
+  const coat = refreshedZhou.variable.clothing.outerwear;
+  const counter = {path:['第一章 图书馆','服务台']};
+  for (const [turn, action, narrative, delta, expected, held, destination] of [
+    ['warm', '我打开暖气，递给周老师一本杂志。', '暖意渐浓，周老师身上只剩一件浅色针织衫和深色长裤。她接过杂志。', {variable:{clothing:{outerwear:null, shoes:null}},temporary:{holdingItem:'杂志'}}, '', '杂志'],
+    ['walk', '我请大家去服务台核对借阅记录。', '三人一起走到服务台。', {}, '', '杂志', counter],
+    ['wait', '我指了指阅览区的座位。', '大家回到阅览区，周老师问我是否要看新刊。', {}, '', '杂志', location],
+    ['return', '我伸出手，示意该出发了。', '杂志到了我手里。周老师套好米色外套的两袖，扣上纽扣。', {variable:{clothing:{outerwear:coat}},temporary:{holdingItem:null}}, coat, '']
+  ]) {
+    const characterChanges = Object.keys(delta).length ? [{id:'synthetic-zhou',...delta}] : [];
+    const movement = destination ? {world:{location:destination},spatialChanges:['synthetic-zhou','synthetic-lin'].map(character_id => ({character_id,action:'move',location:destination,withPlayer:true}))} : {};
+    providerResults.push({content:JSON.stringify({narrative,elapsedMinutes:1,characterChanges,...movement}),finish_reason:'stop'});
+    const job = await play('coat-' + turn, action);
+    assert.equal(job.status,'ready',JSON.stringify(job.error));
+    assert.match(wardrobePrompt,/"outerwear":"无"/u);
+    assert.match(wardrobePrompt,/正式角色缺层即未穿，临时角色缺层未知/u);
+    assert.match(wardrobePrompt,/衣物遮挡、姿势高差和距离/u);
+    const rawWorld=wardrobePrompt.split('当前世界、已解锁规则、场景、地点与角色：').at(-1).split('\n')[0];
+    const shown=JSON.parse(rawWorld).characters.find(row=>row.id==='synthetic-zhou');
+    const outfit=shown.variable.clothing?.layers || shown.variable.clothing;
+    assert.equal(outfit.outerwear,turn==='warm' ? coat : '无');
+    assert.equal(outfit.shoes,'平底鞋');
+    assert.match(wardrobePrompt,/省略去向；穿回写衣名/u);
+    assert.match(wardrobePrompt,/temporary\.holdingItem/u);
+    assert.match(wardrobePrompt,/离手填 null 或余下物品，仍持有则省略，换场也保留/u);
+    const fresh = await runtime.stories.get(ownerId,story.id);
+    const actor = fresh.state.world.characters.find(character => character.id === 'synthetic-zhou');
+    assert.deepEqual(actor.variable.clothing,{...refreshedZhou.variable.clothing,outerwear:expected});
+    assert.equal(actor.temporary.holdingItem,held);
+    if (destination) assert.deepEqual(actor.location.path,destination.path);
+    assert.equal(actor.extra.chuanshu.field_locks['variable.clothing.shoes'].locked,true);
+  }
+  assert.equal(providerCallCount,beforeWardrobeSequence + 4);
+
   const beforeInvalidPatch = await runtime.stories.get(ownerId, story.id);
   const invalidPatchOutput = structuredClone(completeOutput);
   invalidPatchOutput.characterChanges = [{
@@ -278,4 +435,56 @@ test('story turn rejects narrative-only analysis as invalid JSON and accepts com
   assert.equal((await play('unknown-charge','我在原地等候。')).status,'interrupted_unknown');
   assert.equal(providerCallCount,calls+4);
   assert.equal((await runtime.stories.get(ownerId,story.id)).revision,afterPatch.revision);
+
+  async function editPlayer(patch) {
+    story = await runtime.stories.edit(ownerId,story.id,{base_revision:story.revision,target:'player',patch});
+  }
+  await editPlayer({
+    behavior:'手记已经写好',pose:{upper:'抱着登记册'},clothing:{top:'浅灰衬衫',shoes:'白鞋'},
+    field_locks:{behavior:true,'pose.upper':true,'clothing.shoes':true}
+  });
+  let lastPrompt;
+  runtime.provider.request=async({messages})=>{
+    providerCallCount++;
+    lastPrompt=messages.map(message=>message.content).join('\n');
+    return {
+      content:JSON.stringify({
+        narrative:'阅览区仍然安静，桌面传来轻响。',elapsedMinutes:1,
+        player:{behavior:'合上登记册',pose:{upper:'松开双手',lower:'坐下'},clothing:{top:'深色衬衫',shoes:'皮鞋'}},
+        characterChanges:[{id:'synthetic-lin',temporary:{behavior:'另一条行为',pose:{upper:'伸手'}},variable:{clothing:{shoes:'凉鞋'}}}]
+      }),
+      model:'synthetic-player-locks',finish_reason:'stop',attempt_id:`player-lock-${providerCallCount}`
+    };
+  };
+  assert.equal((await play('independent-player-locks','我留在阅览区。')).status,'ready');
+  let player=story.state.world.player;
+  assert.equal(player.behavior,'手记已经写好');
+  assert.deepEqual(player.pose,{upper:'抱着登记册',lower:'坐下'});
+  assert.deepEqual(player.clothing,{top:'深色衬衫',shoes:'白鞋'});
+  assert.match(lastPrompt,/"locked_fields":\["behavior","pose.upper","clothing.shoes"\]/u);
+  await editPlayer({field_locks:{'pose.upper':false},behavior:'手动改成站在门边'});
+  assert.equal((await play('independent-player-unlock','我继续等候。')).status,'ready');
+  assert.equal(story.state.world.player.behavior,'手动改成站在门边');
+  assert.equal(story.state.world.player.pose.upper,'松开双手');
+
+  story=await runtime.stories.edit(ownerId,story.id,{base_revision:story.revision,target:'player_binding',patch:{character_id:'synthetic-lin'}});
+  await editPlayer({
+    behavior:'守着书柜',pose:{upper:'抱住书册'},clothing:{shoes:'布鞋'},
+    field_locks:{behavior:true,'pose.upper':true,'clothing.shoes':true}
+  });
+  assert.equal((await play('bound-player-locks','我在书柜旁等。')).status,'ready');
+  let character=story.state.world.characters.find(item=>item.id==='synthetic-lin');
+  assert.equal(character.temporary.behavior,'守着书柜');
+  assert.deepEqual(character.temporary.pose,{upper:'抱住书册',lower:'坐下'});
+  assert.equal(character.variable.clothing.shoes,'布鞋');
+  assert.match(lastPrompt,/"locked_fields":\["behavior","pose.upper","clothing.shoes"\]/u);
+
+  await editPlayer({field_locks:{behavior:false,'pose.upper':false,'clothing.shoes':false}});
+  assert.equal((await play('bound-player-unlock','我环顾阅览区。')).status,'ready');
+  character=story.state.world.characters.find(item=>item.id==='synthetic-lin');
+  assert.notEqual(character.temporary.behavior,'守着书柜');
+  assert.notEqual(character.temporary.pose.upper,'抱住书册');
+  assert.notEqual(character.variable.clothing.shoes,'布鞋');
+  player=(await runtime.stories.get(ownerId,story.id)).state.world.player;
+  assert.deepEqual(player.field_locks,{behavior:true,'clothing.shoes':true});
 });

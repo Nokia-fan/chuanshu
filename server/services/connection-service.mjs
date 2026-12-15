@@ -76,7 +76,7 @@ export class ConnectionService {
     await this.db.batch([
       ...(row.secret_ref ? [{ sql: 'DELETE FROM connection_secrets WHERE secret_ref=? AND owner_id=?', params: [row.secret_ref,ownerId] }] : []),
       { sql: 'DELETE FROM connections WHERE id=? AND owner_id=?', params: [id,ownerId] },
-      { sql: "DELETE FROM preferences WHERE owner_id=? AND key='active_connection_id' AND value_json=?", params: [ownerId,JSON.stringify(id)] }
+      { sql: "DELETE FROM preferences WHERE owner_id=? AND key IN ('active_connection_id','generation_connection_id') AND value_json=?", params: [ownerId,JSON.stringify(id)] }
     ]);
   }
 
@@ -102,7 +102,17 @@ export class ConnectionService {
     return { ...this.#public(row), api_key: apiKey, model: purpose === 'rewrite' && row.rewrite_model ? row.rewrite_model : row.chat_model };
   }
 
-  async snapshot(ownerId, id = '', purpose = 'chat') {
+  async generationDefaults(ownerId, workspaceId) {
+    const choice = await this.db.get("SELECT value_json FROM preferences WHERE owner_id=? AND key='generation_connection_id'",[ownerId]);
+    const profile = workspaceId && await this.db.get('SELECT p.chat_connection_id FROM workspace_ai_profiles p JOIN workspaces w ON w.id=p.workspace_id WHERE w.owner_id=? AND p.workspace_id=?',[ownerId,workspaceId]);
+    return {custom:choice ? JSON.parse(choice.value_json) : '', chat:profile?.chat_connection_id || ''};
+  }
+
+  async snapshot(ownerId, id = '', purpose = 'chat', generation = null) {
+    if (!id && generation) {
+      const defaults = await this.generationDefaults(ownerId,generation.workspaceId);
+      id = defaults.custom || defaults.chat;
+    }
     const selected = id ? await this.get(ownerId,id) : await this.#activeRow(ownerId);
     if (!selected.enabled) throw new HttpError(422,'connection_disabled','AI 连接已停用。');
     if (!selected.secret_ref) throw new HttpError(422,'connection_key_missing','AI 连接没有密钥。');

@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from '../../shared/schema/canonical.mjs';
 import { HttpError } from '../http/errors.mjs';
+import { cursorPosition, eligibleEntries } from '../../shared/domain/story-memory-visibility.mjs';
+export { eligibleEntries };
 
 const clone = (value) => structuredClone(value);
 const digest = (value) => createHash('sha256').update(typeof value === 'string' ? value : canonicalJson(value)).digest('hex');
@@ -89,49 +91,6 @@ export function textCharacters(entries) {
     (total, entry) => total + Array.from(entryText(entry)).length,
     0
   );
-}
-
-function cursorPosition(cursor = {}) {
-  const chapter = Number(cursor.chapter_index);
-  const end = Number(cursor.active_end ?? cursor.source_offset ?? cursor.active_window?.consumption_range?.end ?? cursor.next_offset ?? 0);
-  return {
-    chapterIndex: Number.isSafeInteger(chapter) ? chapter : 0,
-    activeEnd: Number.isFinite(end) ? end : 0,
-  };
-}
-
-function coordinateEligible(chapterValue, offsetValue, position) {
-  const chapter = Number(chapterValue);
-  if (!Number.isSafeInteger(chapter)) return true;
-  if (chapter > position.chapterIndex) return false;
-  if (chapter === position.chapterIndex && offsetValue != null) {
-    const offset = Number(offsetValue);
-    if (Number.isFinite(offset) && offset > position.activeEnd) return false;
-  }
-  return true;
-}
-
-function memoryEligible(entry, position) {
-  if (!isRecord(entry)) return true;
-  const chapterValue = entry.chapter_index ?? entry.start_chapter_index ?? entry.source_chapter_index;
-  const revealAt = entry.reveal_at ?? entry.source_range?.start;
-  if (!coordinateEligible(chapterValue, revealAt, position)) return false;
-
-  const knownFrom = isRecord(entry.known_from) ? entry.known_from : null;
-  if (knownFrom && !coordinateEligible(knownFrom.chapter_index, knownFrom.source_offset ?? knownFrom.offset, position)) return false;
-
-  const unlock = isRecord(entry.unlock_condition) ? entry.unlock_condition : null;
-  if (unlock && !coordinateEligible(unlock.chapter_index, unlock.source_offset, position)) return false;
-  return true;
-}
-
-export function eligibleEntries(value, position) {
-  const source = Array.isArray(value) ? value : isRecord(value)
-    ? Object.entries(value).map(([id, entry]) => isRecord(entry)
-      ? { id, ...entry }
-      : typeof entry === 'string' ? { id, text: entry } : { id, value: clone(entry) })
-    : [];
-  return source.filter((entry) => memoryEligible(entry, position)).map(clone);
 }
 
 /**

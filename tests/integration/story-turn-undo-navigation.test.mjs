@@ -65,17 +65,80 @@ test('undo skips assistant revisions, replays idempotently and walks two committ
   assert.equal((await r.stories.get(o,s.id)).revision,s.revision);
 });
 
-test('manual edits after the target turn are protected, including across an earlier undo',async(t)=>{
+test('manual edits undo one step at a time, including across a turn undo and a redo', async t=>{
   const {runtime:r,owner:o,story:initial}=await fixture(t);
-  let s=await commitFixtureTurn(r,o,initial,'第一轮');
-  s=await r.stories.edit(o,s.id,{base_revision:s.revision,target:'player',patch:{behavior:'手动修改'}});
-  const authored=s;
-  await assert.rejects(r.stories.undoTurn(o,s.id,{base_revision:s.revision,request_id:'blocked'}),e=>e.code==='undo_state_conflict');
-  assert.equal((await r.stories.get(o,s.id)).state.world.player.behavior,'手动修改');
-  s=await commitFixtureTurn(r,o,s,'第二轮');
-  s=await r.stories.undoTurn(o,s.id,{base_revision:s.revision,request_id:'undo-second'});
-  assert.equal(s.state.world.player.behavior,authored.state.world.player.behavior);
-  await assert.rejects(r.stories.undoTurn(o,s.id,{base_revision:s.revision,request_id:'blocked-first'}),e=>e.code==='undo_state_conflict');
+  const first=await commitFixtureTurn(r,o,initial,'第一轮');
+  const change=await r.stories.edit(o,first.id,{base_revision:first.revision,target:'player',patch:{behavior:'手动修改'}});
+  const latest=await r.stories.edit(o,change.id,{base_revision:change.revision,target:'settings',patch:{model_source_window_chars:1750}});
+  assert.equal(latest.undo_action,'change');
+  const undo=st=>r.stories.undoTurn(o,st.id,navigation(st));
+  const redo=st=>r.stories.redoTurn(o,st.id,navigation(st));
+  const second=await commitFixtureTurn(r,o,latest,'第二轮');
+  const a=await undo(second);
+  assert.equal(a.state.world.player.behavior,'手动修改');
+  assert.equal(a.state.settings.model_source_window_chars,1750);
+  assert.equal(a.undo_action,'change');
+  const b=await undo(a);
+  assert.deepEqual(b.state.settings,change.state.settings);
+  assert.equal(b.state.world.player.behavior,'手动修改');
+  const c=await undo(b);
+  assert.deepEqual(c.state.world,first.state.world);
+  assert.equal(c.undo_action,'turn');
+  const d=await undo(c);
+  assert.equal(d.state.world.turn,0);
+  assert.equal(d.undo_action,'none');
+  const restored=await redo(await redo(await redo(await redo(d))));
+  assert.deepEqual(restored.state.world,second.state.world);
+  assert.deepEqual(restored.state.settings,second.state.settings);
+  assert.equal(restored.can_redo_turn,false);
+  const again=await undo(await undo(restored));
+  assert.deepEqual(again.state.settings,change.state.settings);
+  assert.deepEqual(again.state.turn_navigation,first.state.turn_navigation);
+});
+
+test('whole-turn retry crosses later edits, restores the pre-action snapshot, and redo restores the later edits',async t=>{
+  const {runtime:r,owner:o,story:initial}=await fixture(t);
+  const edit=(s,target,patch)=>r.stories.edit(o,s.id,{base_revision:s.revision,target,patch});
+  const seed=await edit(initial,'player',{situation:'张明独自拜访。'});
+  const played=await commitFixtureTurn(r,o,seed,'第一轮');
+  const linked=await edit(played,'world',{textStyle:{mode:'custom',text:'云雨将至。'},prompt:'随存档的提示'});
+  const changed=await edit(linked,'settings',{model_source_window_chars:1250});
+  const s=await appendAssistant(r,o,changed);
+  const op={...navigation(s),scope:'turn'};
+  const [back,replay]=await Promise.all([r.stories.undoTurn(o,s.id,op),r.stories.undoTurn(o,s.id,op)]);
+  assert.equal(back.current_revision_id,replay.current_revision_id);
+  assert.equal(back.state.world.turn,0);
+  assert.deepEqual(back.state.settings,seed.state.settings);
+  assert.equal(back.state.world.textStyle,undefined);
+  assert.equal(back.state.world.player.situation,seed.state.world.player.situation);
+  assert.equal(back.undo_action,'change');
+  await assert.rejects(r.stories.undoTurn(o,s.id,{...op,scope:'step'}),e=>e.code==='undo_request_conflict');
+  await assert.rejects(r.stories.undoTurn(o,s.id,{...navigation(back),branch_id:'alien'}),e=>e.code==='story_revision_conflict');
+  const forward=await r.stories.redoTurn(o,s.id,navigation(back));
+  assert.deepEqual(forward.state.world,s.state.world);
+  assert.deepEqual(forward.state.settings,s.state.settings);
+  assert.equal(forward.undo_action,'change');
+  const restored=await r.stories.undoTurn(o,s.id,{...navigation(forward),scope:'turn'});
+  const original=await r.stories.undoTurn(o,s.id,navigation(restored));
+  assert.deepEqual(original.state.world,initial.state.world);
+});
+
+test('opening edits, source shifts and chapter jumps undo without changing the active branch or charging for a new turn',async t=>{
+  const {runtime:r,owner:o,story:initial}=await fixture(t);
+  const changed=await r.stories.edit(o,initial.id,{base_revision:0,target:'world',patch:{time:'2026-12-14T10:30',location:{path:['旧街','茶室']}}});
+  const {story:manual}=await r.stories.shiftSource(o,initial.id,{...navigation(changed),unit:'codepoints',delta:2});
+  const jump=await r.stories.navigate(o,manual.id,{base_revision:manual.revision,chapter_index:0});
+  assert.notEqual(jump.current_branch_id,manual.current_branch_id);
+  const back=await r.stories.undoTurn(o,jump.id,navigation(jump));
+  assert.deepEqual(back.state.cursor,manual.state.cursor);
+  assert.equal(back.current_branch_id,jump.current_branch_id);
+  assert.equal(back.state.segment_navigation.anchor.branch_id,jump.current_branch_id);
+  const reset=await r.stories.undoTurn(o,back.id,navigation(back));
+  assert.deepEqual(reset.state.cursor,changed.state.cursor);
+  const start=await r.stories.undoTurn(o,reset.id,navigation(reset));
+  assert.deepEqual(start.state.world,initial.state.world);
+  assert.equal(start.undo_action,'none');
+  assert.equal((await r.stories.redoTurn(o,start.id,navigation(start))).state.world.time,'2026-12-14T10:30');
 });
 
 test('undo crosses memory compression after a turn without treating it as a manual edit',async(t)=>{
@@ -116,4 +179,86 @@ test('assistant-only history and ambiguous legacy history cannot be mistaken for
   delete state.world.messages.find(m=>m.type==='action').turn_id;
   await r.db.run('UPDATE session_revisions SET state_json=? WHERE id=?',[JSON.stringify(state),s.current_revision_id]);
   await assert.rejects(r.stories.undoTurn(o,s.id,{base_revision:s.revision,request_id:'ambiguous'}),e=>e.code==='legacy_history_ambiguous');
+});
+
+function navigation(story) {
+  return {request_id:randomUUID(), base_revision:story.revision, branch_id:story.current_branch_id};
+}
+
+test('redo survives summary reloads, restores the whole head and follows multiple undos in order',async(t)=>{
+  const {runtime:r,owner:o,story:initial}=await fixture(t);
+  const first=await appendAssistant(r,o,await commitFixtureTurn(r,o,initial,'第一步'));
+  const last=await appendAssistant(r,o,await commitFixtureTurn(r,o,first,'第二步'));
+  const undo=s=>r.stories.undoTurn(o,s.id,navigation(s));
+  const redo=s=>r.stories.redoTurn(o,s.id,navigation(s));
+  const oneBack=await undo(last);
+  const twoBack=await undo(oneBack);
+  const summary=await r.stories.getSummary(o,last.id);
+  assert.equal(summary.can_redo_turn,true);
+  assert.deepEqual(summary.state.world.messages,[]);
+  const oneForward=await redo(summary);
+  assert.deepEqual(oneForward.state.world,oneBack.state.world);
+  assert.deepEqual(oneForward.state.cursor,oneBack.state.cursor);
+  assert.equal(oneForward.state.generation_epoch,twoBack.state.generation_epoch+1);
+  const page=await r.stories.getMessagePage(o,last.id,{includeSummary:true});
+  assert.equal(page.story.can_redo_turn,true);
+  assert.equal(page.messages.some(m=>m.content==='第二步'),false);
+  const twoForward=await redo(page.story);
+  assert.deepEqual(twoForward.state.world,last.state.world);
+  assert.deepEqual(twoForward.state.turn_navigation,last.state.turn_navigation);
+  assert.deepEqual(twoForward.state.cursor,last.state.cursor);
+  assert.equal(twoForward.can_redo_turn,false);
+  assert.equal(twoForward.revision,last.revision+4);
+  await assert.rejects(redo(twoForward),e=>e.code==='no_redo_turn');
+  const again=await undo(twoForward);
+  assert.equal(again.state.world.turn,1);
+  const afterRedoUndo=await redo(await undo(await redo(await undo(again))));
+  assert.equal(afterRedoUndo.state.world.turn,1);
+  assert.deepEqual((await redo(afterRedoUndo)).state.world,last.state.world);
+});
+
+test('redo uses the current owner, story, branch and revision and deduplicates concurrent retries',async(t)=>{
+  const {runtime:r,owner:o,story:initial}=await fixture(t);
+  await assert.rejects(r.stories.redoTurn(o,initial.id,{}),e=>e.code==='redo_request_invalid');
+  const played=await commitFixtureTurn(r,o,initial,'开窗');
+  const undo=navigation(played);
+  const back=await r.stories.undoTurn(o,played.id,undo);
+  const args=navigation(back);
+  await assert.rejects(r.stories.redoTurn('other-owner',played.id,args),e=>e.code==='story_not_found');
+  await assert.rejects(r.stories.redoTurn(o,played.id,{...args,branch_id:'other-branch'}),e=>e.code==='story_revision_conflict');
+  await assert.rejects(r.stories.redoTurn(o,played.id,{...args,request_id:undo.request_id}),e=>e.code==='redo_request_conflict');
+  const redo=()=>r.stories.redoTurn(o,played.id,args);
+  const [a,b]=await Promise.all([redo(),redo()]);
+  assert.equal(a.revision,back.revision+1);
+  assert.equal(b.current_revision_id,a.current_revision_id);
+  assert.equal((await redo()).current_revision_id,a.current_revision_id);
+  assert.deepEqual(a.state.world,played.state.world);
+  await assert.rejects(r.stories.redoTurn(o,played.id,{...args,base_revision:a.revision}),e=>e.code==='redo_request_conflict');
+  const count=await r.db.get("SELECT count(*) AS n FROM session_revisions WHERE session_id=? AND kind='redo_turn'",[played.id]);
+  assert.equal(count.n,1);
+});
+
+test('new actions and manual edits close redo without overwriting a newer save',async(t)=>{
+  const {runtime:r,owner:o,story:initial}=await fixture(t);
+  const played=await commitFixtureTurn(r,o,initial,'开窗');
+  const back=await r.stories.undoTurn(o,played.id,navigation(played));
+  const replacement=await commitFixtureTurn(r,o,back,'关门');
+  assert.ok(!replacement.can_redo_turn);
+  await assert.rejects(r.stories.redoTurn(o,played.id,navigation(back)),e=>e.code==='story_revision_conflict');
+  await assert.rejects(r.stories.redoTurn(o,played.id,navigation(replacement)),e=>e.code==='no_redo_turn');
+  const again=await r.stories.undoTurn(o,played.id,navigation(replacement));
+  const edited=await r.stories.edit(o,played.id,{base_revision:again.revision,target:'player',patch:{behavior:'走出门外'}});
+  assert.ok(!edited.can_redo_turn);
+  await assert.rejects(r.stories.redoTurn(o,played.id,navigation(again)),e=>e.code==='story_revision_conflict');
+  await assert.rejects(r.stories.redoTurn(o,played.id,navigation(edited)),e=>e.code==='no_redo_turn');
+  assert.equal((await r.stories.get(o,played.id)).state.world.player.behavior,'走出门外');
+});
+
+test('legacy action histories can be restored and undone again without provider calls',async(t)=>{
+  const {runtime:r,owner:o,story:initial}=await fixture(t);
+  const played=await commitFixtureTurn(r,o,initial,'旧档开门',{legacy:true});
+  const back=await r.stories.undoTurn(o,played.id,navigation(played));
+  const restored=await r.stories.redoTurn(o,played.id,navigation(back));
+  assert.deepEqual(restored.state.world,played.state.world);
+  assert.equal((await r.stories.undoTurn(o,played.id,navigation(restored))).state.world.turn,0);
 });

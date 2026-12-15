@@ -1057,9 +1057,14 @@ test('local HTTP workflow needs no login, imports a source, stores cards, and co
   assert.match(effectiveCharacterPrompt,/两栏合计尽量不超过30字/u);
   const sourcePayload=JSON.parse(characterGenerationRequestMessages.at(-1).findLast(m=>m.role==='user').content);
   assert.ok(sourcePayload.source_ranges.length>0);
+  assert.equal(characterGenerationJob.result.source_coverage.coverage_ratio,1);
+  assert.equal(characterGenerationJob.result.source_coverage.covered_chars,sourcePayload.source_ranges.reduce((sum,row)=>sum+Array.from(row.text).length,0));
+  assert.ok(assistantCandidateBefore.data.citations.length>0,'source verification remains local');
+  assert.doesNotMatch(effectiveCharacterPrompt,/citation_ids|field_evidence|initial_fields/u);
   for(const range of sourcePayload.source_ranges){
     assert.deepEqual(Object.keys(range),['text']);
-    assert.match(range.text,/\[E\d+\]/u);
+    assert.doesNotMatch(range.text,/\[E\d+\]/u);
+    assert.ok(range.text.includes('二十二岁的阿青站在窗边'));
   }
   assert.match(effectiveCharacterPrompt,/background侧重通用来历与重要关系/u,'assistant generation prompt keeps background focused on general identity and relationships');
   assert.match(effectiveCharacterPrompt,/推断\/推测\/推定/u,'assistant generation prompt keeps source-meta language out of card values');

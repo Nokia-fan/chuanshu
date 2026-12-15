@@ -1,3 +1,4 @@
+import { chapterPlan } from './document-chapter-reindex.mjs';
 import { textView } from '../../shared/domain/source-text.mjs';
 import { Worker } from 'node:worker_threads';
 import { randomUUID, createHash } from 'node:crypto';
@@ -135,7 +136,12 @@ export class DocumentService {
     await mkdir(this.tempDir, { recursive: true, mode: 0o700 });
     const filePath = path.join(this.tempDir, `${randomUUID()}.import`);
     const file = await open(filePath, 'wx', 0o600);
-    try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
+    try {
+      try { await file.writeFile(bytes); await file.sync(); } finally { await file.close(); }
+    } catch (error) {
+      await unlink(filePath).catch(() => {});
+      throw error;
+    }
     return filePath;
   }
 
@@ -189,15 +195,17 @@ export class DocumentService {
     } finally { await unlink(tmp).catch(() => {}); }
   }
 
-  // Local maintenance only. Rebuild a derived revision without changing the
+  // Rebuild a derived revision without changing the
   // original bytes, rewriting old chapter IDs or moving pinned story cursors.
-  async reindexChapters(ownerId,workspaceId,documentId,expectedRevision) {
+  async reindexChapters(ownerId,workspaceId,documentId,expectedRevision,options={}) {
+    if(options.mode && !['preview','apply'].includes(options.mode)) throw new HttpError(400,'chapter_plan_invalid','无效的分章操作。');
+    if(options.mode==='apply' && !/^[a-f0-9]{64}$/.test(options.plan_id || '')) throw new HttpError(400,'chapter_plan_required','请先预览本次分章。');
     const doc=await this.db.get('SELECT d.* FROM documents d JOIN workspace_documents wd ON wd.document_id=d.id WHERE d.id=? AND d.owner_id=? AND wd.workspace_id=?',[documentId,ownerId,workspaceId]);
     if (!doc || doc.source_revision!==expectedRevision || doc.mime_type!=='text/plain') throw new HttpError(409,'source_revision_changed','仅能重新分章当前的纯文本版本。');
     const bytes=await this.blobs.get(doc.byte_hash);
     const tmp=await this.#writeTemp(bytes);
     try {
-      return await this.#finishImport(ownerId,workspaceId,tmp,{filename:doc.source,contentType:doc.mime_type,title:doc.title,source:doc.source,reindex:doc});
+      return await this.#finishImport(ownerId,workspaceId,tmp,{filename:doc.source,contentType:doc.mime_type,title:doc.title,source:doc.source,reindex:doc,reslice:options});
     } finally { await unlink(tmp).catch(()=>{}); }
   }
 
@@ -206,16 +214,22 @@ export class DocumentService {
     if (!workspace) throw new HttpError(404, 'workspace_not_found', '工作区不存在。');
     const parsed = await workerImport(tempPath, input.filename, input.contentType);
     if (!parsed.chapters.length) throw new HttpError(422, 'document_has_no_text', '文档没有可导入的正文。');
-    const original = await this.blobs.putFile(tempPath);
     const titleHint = String(input.title || parsed.title || path.basename(input.filename, path.extname(input.filename)) || '未命名文档').trim().slice(0, 240);
-    const existing = await this.db.get(`SELECT d.* FROM documents d JOIN source_versions sv ON sv.document_id=d.id
-      WHERE d.owner_id=? AND d.source=? AND d.title=? AND sv.canonical_hash=? LIMIT 1`, [ownerId,input.source,titleHint,parsed.content_hash]);
-    if (existing && !input.reindex) {
+    const findExisting=()=>this.db.get(`SELECT d.* FROM documents d
+      WHERE d.owner_id=? AND d.title=? AND (d.content_hash=? OR (d.source=? AND EXISTS
+        (SELECT 1 FROM source_versions s WHERE s.document_id=d.id AND s.canonical_hash=?)))
+      ORDER BY EXISTS (SELECT 1 FROM workspace_documents w WHERE w.document_id=d.id AND w.workspace_id=?) DESC,
+        d.content_hash=? DESC, d.created_at, d.id LIMIT 1`, [ownerId,titleHint,parsed.content_hash,input.source,parsed.content_hash,workspaceId,parsed.content_hash]);
+    const reuse = async existing => {
       await this.db.run('INSERT OR IGNORE INTO workspace_documents(workspace_id,document_id,created_at) VALUES(?,?,?)', [workspaceId, existing.id, now()]);
-      return { document: existing, reused: true, chapter_count: parsed.chapters.length };
-    }
-    const lineage = await this.db.get('SELECT * FROM documents WHERE owner_id=? AND source=? AND title=? ORDER BY updated_at DESC LIMIT 1', [ownerId,input.source,titleHint]);
-    if (input.reindex && (lineage?.id!==input.reindex.id || lineage.source_revision!==input.reindex.source_revision || original.hash!==lineage.byte_hash || parsed.content_hash!==lineage.content_hash)) {
+      const current=await this.db.get('SELECT chapter_count FROM source_versions WHERE document_id=? AND revision=?',[existing.id,existing.source_revision]);
+      return { document: existing, reused: true, chapter_count: current?.chapter_count??parsed.chapters.length };
+    };
+    const existing=!input.reindex&&await findExisting();
+    if(existing)return reuse(existing);
+    const original = input.reindex ? {hash:parsed.byte_hash} : await this.blobs.putFile(tempPath);
+    const lineage = input.reindex ? await this.db.get('SELECT * FROM documents WHERE owner_id=? AND id=?',[ownerId,input.reindex.id]) : await this.db.get('SELECT * FROM documents WHERE owner_id=? AND source=? AND title=? ORDER BY updated_at DESC LIMIT 1', [ownerId,input.source,titleHint]);
+    if (input.reindex && (lineage?.id!==input.reindex.id || lineage.source_revision!==input.reindex.source_revision || lineage.title!==input.reindex.title || original.hash!==lineage.byte_hash || parsed.content_hash!==lineage.content_hash)) {
       throw new HttpError(409,'source_revision_changed','原文已变化，取消重分章。');
     }
     const documentId = lineage?.id || randomUUID();
@@ -224,7 +238,15 @@ export class DocumentService {
       ? createHash('sha256').update(original.hash).update(JSON.stringify(parsed.chapters.map(c=>[c.title,c.text]))).digest('hex')
       : original.hash;
     const sourceRevision='sha256-'+revisionHash;
-    if (input.reindex && sourceRevision===lineage.source_revision) return {document:lineage,reused:true,chapter_count:parsed.chapters.length};
+    let plan;
+    if (input.reindex) {
+      const {mode,plan_id}=input.reslice;
+      if (mode==='apply' && plan_id!==revisionHash) throw new HttpError(409,'chapter_plan_changed','分章结果已有变化，请重新预览。');
+      plan=await chapterPlan({db:this.db,blobs:this.blobs,doc:lineage,parsed,hash:revisionHash,apply:mode!=='preview'});
+      if(mode==='preview') return plan.preview;
+      if(sourceRevision===lineage.source_revision || (mode==='apply' && !plan.preview.changed))
+        return {document:lineage,reused:true,chapter_count:parsed.chapters.length};
+    }
     const createdAt = now();
     const title = String(input.title || parsed.title || path.basename(input.filename, path.extname(input.filename)) || '未命名文档').trim().slice(0, 240);
     const chapterRows = [];
@@ -257,10 +279,19 @@ export class DocumentService {
     const statements = [
       lineage
         ? { sql: 'UPDATE documents SET source_revision=?,byte_hash=?,content_hash=?,normalizer_version=?,mime_type=?,encoding=?,status=?,revision=?,metadata_json=?,updated_at=? WHERE id=? AND owner_id=?', params:[doc.source_revision,doc.byte_hash,doc.content_hash,doc.normalizer_version,doc.mime_type,doc.encoding,doc.status,doc.revision,doc.metadata_json,doc.updated_at,doc.id,ownerId] }
-        : { sql: 'INSERT INTO documents(id,owner_id,title,source,source_revision,byte_hash,content_hash,normalizer_version,mime_type,encoding,status,revision,metadata_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', params: [doc.id,doc.owner_id,doc.title,doc.source,doc.source_revision,doc.byte_hash,doc.content_hash,doc.normalizer_version,doc.mime_type,doc.encoding,doc.status,doc.revision,doc.metadata_json,doc.created_at,doc.updated_at] },
+        : { sql: `INSERT INTO documents(id,owner_id,title,source,source_revision,byte_hash,content_hash,normalizer_version,mime_type,encoding,status,revision,metadata_json,created_at,updated_at)
+          SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM documents WHERE owner_id=? AND title=? AND content_hash=?)`,
+          params: [doc.id,doc.owner_id,doc.title,doc.source,doc.source_revision,doc.byte_hash,doc.content_hash,doc.normalizer_version,doc.mime_type,doc.encoding,doc.status,doc.revision,doc.metadata_json,doc.created_at,doc.updated_at,ownerId,title,doc.content_hash], expectChanges:1 },
       { sql: 'INSERT INTO source_versions(id,document_id,revision,original_blob_hash,original_codec,legacy_hash,canonical_hash,normalizer_version,chapter_count,metadata_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)', params: [sourceVersionId,documentId,sourceRevision,original.hash,parsed.encoding,null,parsed.content_hash,SOURCE_NORMALIZER_VERSION,chapterRows.length,JSON.stringify({ title: input.title || parsed.title || '' }),createdAt] },
       { sql: 'INSERT OR IGNORE INTO workspace_documents(workspace_id,document_id,created_at) VALUES(?,?,?)', params: [workspaceId,documentId,createdAt] }
     ];
+    if (plan) {
+      const update=statements[0];
+      update.sql+=' AND source_revision=? AND byte_hash=? AND revision=? AND EXISTS (SELECT 1 FROM workspace_documents WHERE workspace_id=? AND document_id=?)'+plan.guard;
+      update.params.push(lineage.source_revision,lineage.byte_hash,lineage.revision,workspaceId,documentId,...plan.params);
+      update.expectChanges=1;
+      statements.push(...plan.statements);
+    }
     for (const row of chapterRows) {
       statements.push({ sql: 'INSERT INTO chapters(id,document_id,source_revision,chapter_index,title,blob_hash,text_hash,codepoint_length) VALUES(?,?,?,?,?,?,?,?)', params: [row.id,documentId,sourceRevision,row.index,row.title,row.blob.hash,row.textHash,row.codepointLength] });
       statements.push({ sql: 'INSERT INTO source_chapters(id,source_version_id,chapter_index,title,normalized_blob_hash,text_hash,codepoint_length) VALUES(?,?,?,?,?,?,?)', params: [row.id,sourceVersionId,row.index,row.title,row.blob.hash,row.textHash,row.codepointLength] });
@@ -281,7 +312,15 @@ export class DocumentService {
         chunkIndex += 1;
       }
     }
-    await this.db.batch(statements);
+    try { await this.db.batch(statements); }
+    catch(error) {
+      if(plan && error.code==='EXPECT_CHANGES') throw new HttpError(409,'chapter_plan_stale','作品或阅读进度已更新，原目录未被替换，请重试。');
+      if(!lineage&&error.code==='EXPECT_CHANGES'){
+        const winner=await findExisting();
+        if(winner)return reuse(winner);
+      }
+      throw error;
+    }
     return { document: doc, reused: false, source_version_created: Boolean(lineage), chapter_count: chapterRows.length };
   }
 
@@ -293,5 +332,38 @@ export class DocumentService {
     const from = Math.max(0, Math.min(points.length, start));
     const to = end == null ? Math.min(points.length, from + 12000) : Math.max(from, Math.min(points.length, end));
     return { chapter_id: row.id, document_id: row.document_id, source_revision: row.source_revision, chapter_index: row.chapter_index, title: row.title, text: points.slice(from, to), start: from, end: to, codepoint_length: row.codepoint_length };
+  }
+
+  async readSourcePage(ownerId, documentId, revision, { chapterIndex, offset, size, backward }) {
+    const select = `SELECT id, chapter_index, codepoint_length FROM chapters
+      WHERE document_id=? AND source_revision=?`;
+    const binding = [documentId, revision];
+    const previous = index => this.db.get(`${select} AND codepoint_length>0 AND chapter_index<? ORDER BY chapter_index DESC LIMIT 1`, [...binding, index]);
+    const next = index => this.db.get(`${select} AND codepoint_length>0 AND chapter_index>? ORDER BY chapter_index LIMIT 1`, [...binding, index]);
+    let chapter = await this.db.get(`${select} AND chapter_index=?`, [...binding, chapterIndex]);
+    if (!chapter) throw new HttpError(404, 'chapter_not_found', '该原文版本没有此章节。');
+    if (offset > chapter.codepoint_length) throw new HttpError(416, 'codepoint_range_invalid', '显示位置超出本章范围。');
+    const chapters = [];
+    let position = offset;
+    let remaining = size;
+    while (chapter && remaining > 0) {
+      const start = backward ? Math.max(0, position - remaining) : position;
+      const end = backward ? position : Math.min(chapter.codepoint_length, position + remaining);
+      if (start < end) {
+        chapters.push(await this.getChapterText(ownerId, chapter.id, start, end));
+        remaining -= end - start;
+      }
+      if (remaining === 0) break;
+      chapter = await (backward ? previous : next)(chapter.chapter_index);
+      position = backward ? chapter?.codepoint_length : 0;
+    }
+    if (backward) chapters.reverse();
+    const first = chapters[0];
+    const last = chapters.at(-1);
+    const start = first ? { chapter_index:first.chapter_index, offset:first.start } : { chapter_index:chapterIndex, offset };
+    const end = last ? { chapter_index:last.chapter_index, offset:last.end } : start;
+    return { chapters, start, end,
+      previous: (start.offset > 0 || await previous(start.chapter_index)) ? start : null,
+      next: (last && last.end < last.codepoint_length || await next(end.chapter_index)) ? end : null };
   }
 }

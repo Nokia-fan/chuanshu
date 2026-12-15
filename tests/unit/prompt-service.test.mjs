@@ -49,7 +49,11 @@ test('new character prompt keys distinguish the initial appearance from the sour
     assert.match(prompt, /原文末尾|最终状态/u);
     assert.match(prompt, /首次出场/u);
     for (const event of ['伤势', '死亡', '成长', '恋爱']) assert.ok(prompt.includes(event), `${key} must exclude later ${event}`);
-    assert.match(prompt, /initial_fields/u);
+    if(key==='character_generation_legacy')assert.match(prompt,/initial_fields/u);
+    else {
+      assert.doesNotMatch(prompt,/initial_fields|field_evidence|citation_ids|citations|\[E\d+\]/u);
+      assert.match(prompt,/新卡省略中性默认值/u);
+    }
     assert.match(prompt, /刷新已有角色时.*(?:不重置|不生成重置)/u);
   }
 });
@@ -151,7 +155,8 @@ test('compact role guidance reaches generated messages, profile repair and story
   const initial=await preview();
   assert.equal(initial.length,1);
   const content=initial[0].content;
-  assert.match(content,/最多2张/);
+  assert.match(content,/一次生成2张不同人物.*指定名单须逐人返回.*exclude_names/);
+  assert.doesNotMatch(content,/citation_ids|citations|field_evidence/);
   assert.match(content,/condition.*4至12字.*不写开关词、解除条件.*prompt 仅开启时发送/);
   assert.match(content,/8至20字/);
   assert.match(promptMessage('story').content,/memoryAdditions.*8至20字/);

@@ -1,3 +1,5 @@
+import { activeCharacterForPrompt } from './story-context.mjs';
+import { storyMemoryCursor } from '../../shared/domain/story-memory-visibility.mjs';
 import { readChapters } from './chapter-scan.mjs';
 import { textView } from '../../shared/domain/source-text.mjs';
 import { generatedDetails, CHARACTER_DETAIL_GUIDE } from './character-details.mjs';
@@ -25,7 +27,6 @@ const DEFAULT_ASSISTANT_HISTORY_BUDGET = 12000;
 const MAX_ASSISTANT_HISTORY_BUDGET = 1000000;
 const FORBIDDEN_DECISION_CARD_KEYS = new Set(['__proto__', 'prototype', 'constructor']);
 const INLINE_CHARACTER_INITIAL_FIELDS = Object.freeze([
-  ['fixed.firstMessage', '', '新角色卡不预填后续剧情对白。'],
   ['temporary.present', true, '新角色加入名册后默认启用，按所在地点参与互动。'],
   ['temporary.behavior', '等待互动', '新角色导入时从中性等待状态开始，不继承后续剧情行动。'],
   ['temporary.expression', '平静', '新角色导入时采用中性表情，不继承后续剧情表情。'],
@@ -191,9 +192,9 @@ function assistantEditReceiptSpec(action, story) {
     const character = action.scope === 'character'
       ? (story.state.world.characters || []).find((item) => String(item.id) === String(action.character_id || ''))
       : null;
-    if (!character || path.length !== 3 || path[0] !== 'variable' || path[1] !== 'relationship' || !['affection', 'trust', 'familiarity'].includes(path[2])) return null;
+    if (!character || path.length !== 3 || path[0] !== 'variable' || path[1] !== 'relationship' || !['affection', 'trust', 'familiarity','obedience'].includes(path[2])) return null;
     const relationship = character.variable?.relationship;
-    const before = relationship?.[path[2]];
+    const before = relationship?.[path[2]] ?? (path[2]==='obedience'?0:undefined);
     if (typeof before !== 'number' || !Number.isFinite(before) || typeof action.value !== 'number' || !Number.isFinite(action.value)) return null;
     return {
       target: 'numeric',
@@ -236,10 +237,10 @@ function assistantEditReceiptSpec(action, story) {
     const metrics = Object.keys(fields.relationship);
     const metric = metrics[0];
     const value = fields.relationship[metric];
-    if (metrics.length !== 1 || !['affection', 'trust', 'familiarity'].includes(metric) || typeof value !== 'number' || !Number.isFinite(value)) return null;
-    const bounds = { affection: [-100, 100], trust: [0, 100], familiarity: [0, 100] }[metric];
+    if (metrics.length !== 1 || !['affection', 'trust', 'familiarity','obedience'].includes(metric) || typeof value !== 'number' || !Number.isFinite(value)) return null;
+    const bounds = { affection: [-100, 100], trust: [0, 100], familiarity: [0, 100], obedience: [-100, 100] }[metric];
     if (!Number.isInteger(value) || value < bounds[0] || value > bounds[1]) return null;
-    const before = character.variable?.relationship?.[metric];
+    const before = character.variable?.relationship?.[metric] ?? (metric==='obedience'?0:undefined);
     if (typeof before !== 'number' || !Number.isFinite(before)) return null;
     return { target: 'character', characterId: String(character.id), patch, changes: [change('character', character.id, `variable.relationship.${metric}`, before, value)] };
   }
@@ -285,6 +286,7 @@ function numericPaths(root, scope, prefix = [], output = [], depth = 0) {
   const entries = Array.isArray(root) ? root.entries() : Object.entries(root);
   for (const [key, value] of entries) {
     if (output.length >= 300) break;
+    if (prefix.at(-1) === 'effects' && value?.active === false) continue;
     const segment = String(key);
     if (['__proto__','prototype','constructor'].includes(segment)) continue;
     const path = [...prefix, segment];
@@ -362,11 +364,11 @@ function summarizeDecisionCards(value, limit = 30) {
 function compactStoryContext(story) {
   const state=story.state||{};
   const world=state.world||{};
-  const cursor={
+  const cursor=storyMemoryCursor(story, {
     chapter_index:Number(state.cursor?.chapter_index||0),
     active_end:Number(state.cursor?.active_window?.consumption_range?.end??state.cursor?.next_offset??0),
     document_revision:state.source_binding?.document_revision||''
-  };
+  });
   const sourceText=String(state.cursor?.active_window?.text||'');
   const characters=(world.characters||[]).slice(0,100).map((character)=>resolveCharacterView(character,cursor,{
     audience:'actor',sourceRevision:cursor.document_revision,branchId:story.current_branch_id,
@@ -396,9 +398,9 @@ function compactStoryContext(story) {
     story_id:story.id,revision:story.revision,title:world.title||'',source_document_id:story.document_id,
     cursor:{chapter_index:state.cursor?.chapter_index,chapter_title:state.cursor?.chapter_title,next_offset:state.cursor?.next_offset,chapter_end:state.cursor?.chapter_end},
     current_source_window:clip(state.cursor?.active_window?.text,6000),
-    player:{id:world.player?.id,name:clip(world.player?.name,120),role:clip(world.player?.role,500),background:clip(world.player?.background,1200),behavior:clip(world.player?.behavior,500),location:world.player?.location},
+    player:{id:world.player?.id,name:clip(world.player?.name,120),role:clip(world.player?.role,500),background:clip(world.player?.background,1200),behavior:clip(world.player?.behavior,500),situation:clip(world.player?.situation,500),location:world.player?.location},
     world:{background:clip(world.background,2000),prompt:clip(world.prompt,2000),location:world.location,time:clip(world.time,120),timeNote:clip(world.timeNote,500),scene:world.scene?{title:clip(world.scene.title,240),summary:clip(world.scene.summary,1200),goal:clip(world.scene.goal,500),tension:clip(world.scene.tension,500),phase:world.scene.phase}:null,turn:world.turn},
-    characters:characters.map((character)=>({
+    characters:characters.map(activeCharacterForPrompt).map((character)=>({
       id:character.id,name:clip(character.fixed?.name||character.name,120),role:clip(character.fixed?.role,200),description:clip(character.fixed?.description,500),
       story_role:character.story_role,present:character.present,location:character.location,sceneParticipation:character.sceneParticipation,
       can_reply:character.can_reply,
@@ -1733,14 +1735,15 @@ export class QueryService {
     if(!meta.valid)throw new HttpError(422,'character_import_meta_language_invalid','来源说明必须放入独立的推定资料，不能写进角色卡正文。',{issues:meta.issues});
 
     const details=generatedDetails(card.variable,citations);
+    delete card.fixed.firstMessage;
     for(const {field,value} of INLINE_CHARACTER_INITIAL_FIELDS)setAtPath(card,field,value);
     card.variable.possibilities=[];
     Object.assign(card.variable,details.result);
     card.variable.relationship={affection:0,trust:0,familiarity:0};
     card.sceneParticipation={mode:'local'};
 
-    const field_evidence=Array.isArray(action.field_evidence)?structuredClone(action.field_evidence):[];
-    const inferred_fields=Array.isArray(action.inferred_fields)?structuredClone(action.inferred_fields):[];
+    const field_evidence=Array.isArray(action.field_evidence)?structuredClone(action.field_evidence.filter(item=>item?.field!=='fixed.firstMessage')):[];
+    const inferred_fields=Array.isArray(action.inferred_fields)?structuredClone(action.inferred_fields.filter(item=>item?.field!=='fixed.firstMessage')):[];
 
     const hasIntimacyClaim=(target)=>
       field_evidence.some((item)=>pathsOverlap(String(item?.field||''),target))||

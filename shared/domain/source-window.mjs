@@ -1,6 +1,7 @@
 import { SOURCE_OFFSET_BASIS } from './source-text.mjs';
 
 export const DEFAULT_SOURCE_WINDOW_CHARS = 1200;
+export const DEFAULT_MODEL_SOURCE_WINDOW_CHARS = 2000;
 export const MIN_SOURCE_WINDOW_CHARS = 10;
 export const MAX_SOURCE_WINDOW_CHARS = 20_000;
 
@@ -156,6 +157,7 @@ export function buildSourceWindow({
   chapter,
   document,
   start = 0,
+  exactEnd,
   stepMode = 'chars',
   advanceChars = DEFAULT_SOURCE_WINDOW_CHARS,
   advanceParagraphs = DEFAULT_ADVANCE_PARAGRAPHS,
@@ -169,7 +171,10 @@ export function buildSourceWindow({
   let end;
   const isParagraphMode = stepMode === 'paragraphs';
 
-  if (isParagraphMode) {
+  if (exactEnd !== undefined) {
+    if (!Number.isSafeInteger(exactEnd) || exactEnd <= safeStart || exactEnd > points.length) return null;
+    end = exactEnd;
+  } else if (isParagraphMode) {
     end = findParagraphEnd(points, safeStart, advanceParagraphs);
   } else {
     const advance = boundedInteger(advanceChars, DEFAULT_SOURCE_WINDOW_CHARS);

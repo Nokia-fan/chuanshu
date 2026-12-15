@@ -384,7 +384,8 @@ test('execute validates exact citations inside the frozen source and stores a re
   assert.equal(h.calls[0].jsonOutput, true);
   assert.equal(JSON.stringify(h.calls[0].messages).includes(sourceText), true);
   assert.match(h.calls[0].messages[0].content, /完整三组角色卡/u);
-  assert.match(h.calls[0].messages[0].content, /role.*description.*background.*firstMessage/u);
+  assert.match(h.calls[0].messages[0].content, /role.*description.*background/u);
+  assert.doesNotMatch(h.calls[0].messages[0].content, /firstMessage/u);
   assert.match(h.calls[0].messages[0].content, /不能用“无”/u);
   assert.match(h.calls[0].messages[0].content, /无依据的事实字段省略/u);
   assert.doesNotMatch(h.calls[0].messages[0].content, /fixed\.description 至少 12 个 Unicode 码点/u);
@@ -1005,7 +1006,7 @@ test('refresh_existing accepts an explicitly empty sexualStatus and retains full
   assert.match(h.calls[0].messages[0].content,/三组角色卡.*只输出/u);
 });
 
-test('new-card prompts omit saved story state while refresh prompts retain it and CAS context stays private', async () => {
+test('new-card prompts include only the frozen current path and world instructions while refresh retains scene state and CAS stays private', async () => {
   const story = {
     id: 'story-context-test', document_id: 'doc-1', revision: 7, current_revision_id: 'story-revision-7', current_branch_id: 'branch-1',
     state: {
@@ -1033,13 +1034,17 @@ test('new-card prompts omit saved story state while refresh prompts retain it an
   assert.equal(newRequest.parameters.story_application_context.artifact_aliases[0].logical_key, 'late-logical-sentinel');
   await newHarness.service.execute({ id: 'new-card-context-job', owner_id: 'owner-1', request: newRequest });
   const newMessages = JSON.stringify(newHarness.calls[0].messages);
-  for (const sentinel of ['LATE_SCENE_SENTINEL', 'LATE_TIME_SENTINEL', 'LATE_MEMORY_SENTINEL', 'LATE_PLAYER_SENTINEL', '末章位置哨兵', 'late-logical-sentinel', 'artifact-private-sentinel']) {
+  for (const sentinel of ['LATE_SCENE_SENTINEL', 'LATE_TIME_SENTINEL', 'LATE_MEMORY_SENTINEL', 'LATE_PLAYER_SENTINEL', 'late-logical-sentinel', 'artifact-private-sentinel']) {
     assert.equal(newMessages.includes(sentinel), false, `new-card model prompt leaked ${sentinel}`);
   }
   assert.equal(newMessages.includes('story_application_context'), false);
+  assert.deepEqual(newRequest.parameters.location_reference,{player_path:['末章位置哨兵']});
+  assert.deepEqual(JSON.parse(newHarness.calls[0].messages.at(-1).content).location_reference.player_path,['末章位置哨兵']);
+  assert.equal(newMessages.split('末章位置哨兵').length,2);
   assert.ok(newMessages.includes('通用世界补充设定'));
-  assert.match(newMessages, /field_evidence.*inferred_fields.*initial_fields/u);
-  assert.match(newMessages, /citation_ids.*\[\]/u);
+  assert.doesNotMatch(newMessages, /field_evidence|inferred_fields|initial_fields|citation_ids|\[E\d+\]/u);
+  assert.equal(newMessages.split('通用世界补充设定').length,2);
+  assert.equal(JSON.parse(newHarness.calls[0].messages.at(-1).content).source_ranges[0].text,sourceText);
 
   const refreshHarness = configureStory(makeHarness({ providerResponses: [{ content: completeCandidateResponse({ authorCompletion: false }) }] }));
   await refreshHarness.service.enqueue('owner-1', { document_id: 'doc-1', story_id: story.id, request_id: 'refresh-keeps-context', profile_policy: 'refresh_existing' });
@@ -1053,6 +1058,7 @@ test('new-card prompts omit saved story state while refresh prompts retain it an
   for (const sentinel of ['LATE_SCENE_SENTINEL', 'LATE_TIME_SENTINEL', 'LATE_MEMORY_SENTINEL', 'LATE_PLAYER_SENTINEL']) assert.ok(refreshMessages.includes(sentinel));
   assert.equal(refreshMessages.includes('late-logical-sentinel'), false);
   assert.equal(refreshMessages.includes('story_application_context'), false);
+  assert.equal(refreshMessages.split('末章位置哨兵').length,2);
 });
 
 test('complete generation keeps creative profile fields and repairs a missing body', async () => {
@@ -1066,8 +1072,10 @@ test('complete generation keeps creative profile fields and repairs a missing bo
   assert.equal(saved.data.character.variable.socialIdentity, '旅人');
   assert.equal(saved.data.character.variable.intimacy.sexualStatus, '尚未建立相关记录');
   const initialFields = new Set(saved.data.initial_fields.map((item) => item.field));
+  assert.equal(Object.hasOwn(saved.data.character.fixed,'firstMessage'),false);
+  assert.equal(initialFields.has('fixed.firstMessage'),false);
   for (const field of [
-    'fixed.firstMessage', 'temporary.present', 'temporary.behavior', 'temporary.expression', 'temporary.expressionKey',
+    'temporary.present', 'temporary.behavior', 'temporary.expression', 'temporary.expressionKey',
     'temporary.psychology', 'temporary.pose.upper', 'temporary.pose.lower', 'temporary.effects', 'temporary.scheduleExceptions', 'variable.attitude',
     'variable.relationship.affection', 'variable.relationship.trust', 'variable.relationship.familiarity',
     'variable.intimacy.sexualStatus', 'variable.intimacy.totalCount', 'variable.intimacy.partnerCounts',
@@ -1258,8 +1266,7 @@ test('complete normalized initial metadata is accepted and idempotently reproces
   const job = { id: 'initial-fields-replay-job', owner_id: 'owner-1', request: h.jobsCreated.at(-1).request };
   const firstResult = await h.service.execute(job);
   const first = await h.service.getCandidate('owner-1', firstResult.candidate_ids[0]);
-  assert.equal(first.data.initial_fields.length, controlledInitialFields.length);
-  assert.deepEqual(first.data.initial_fields.map((item) => item.field), controlledInitialFields);
+  assert.deepEqual(first.data.initial_fields.map((item) => item.field), controlledInitialFields.filter(field=>field!=='fixed.firstMessage'));
   assert.equal(first.data.character.temporary.behavior, '等待互动');
   assert.equal(first.data.character.temporary.psychology, '平常');
   assert.equal(h.calls.length, 1);
@@ -1344,7 +1351,7 @@ test('new cards start before later injury, death, romance and growth while refre
   await newHarness.service.enqueue('owner-1', { document_id: 'doc-1', request_id: 'new-initial-state', profile_policy: 'complete', mode: 'combined', selected_chapter_indices: [0, 1] });
   const newResult = await newHarness.service.execute({ id: 'new-initial-state-job', owner_id: 'owner-1', request: newHarness.jobsCreated.at(-1).request });
   const newCard = (await newHarness.service.getCandidate('owner-1', newResult.candidate_ids[0])).data.character;
-  assert.equal(newCard.fixed.firstMessage, '');
+  assert.equal(Object.hasOwn(newCard.fixed,'firstMessage'),false);
   assert.equal(newCard.temporary.present, true);
   assert.equal(newCard.temporary.behavior, '等待互动');
   assert.equal(newCard.temporary.expression, '平静');
@@ -1719,7 +1726,7 @@ test('player labels need no literal quote, ordinary generation stops when all re
   }
 });
 
-test('multi-pick runs all paid rounds in 2+2 batches and replays without another request',async()=>{
+test('multi-pick requests everyone first, tops up the missing pair and replays without another request',async()=>{
   const names=['同学A','同学B','同学C','同学D'];
   const groups=[names.slice(0,2),names.slice(2)];
   const h=makeHarness({providerResponses:[...groups,...groups,...groups].map(compactNamedResult)});
@@ -1729,7 +1736,7 @@ test('multi-pick runs all paid rounds in 2+2 batches and replays without another
   assert.deepEqual(result.rounds.map(x=>x.generated),[4,4,4]);
   assert.equal(new Set(result.candidate_ids).size,12);
   assert.equal(h.calls.length,6);
-  assert.deepEqual(h.calls.map(c=>JSON.parse(c.messages.at(-1).content).target_names),[...groups,...groups,...groups]);
+  assert.deepEqual(h.calls.map(c=>JSON.parse(c.messages.at(-1).content).target_names),[names,groups[1],names,groups[1],names,groups[1]]);
   assert.deepEqual((await h.service.execute(job)).candidate_ids,result.candidate_ids);
   assert.equal(h.calls.length,6);
 });
@@ -1799,11 +1806,26 @@ test('generation uses a one-job system draft including deliberate empty text, wi
     assert.ok(ranges.length);
     for(const range of ranges) {
       assert.deepEqual(Object.keys(range),['text']);
-      assert.match(range.text,/\[E\d+\]/u);
+      assert.equal(range.text,sourceText);
+      assert.doesNotMatch(range.text,/\[E\d+\]/u);
     }
     const systems=messages.filter(m=>m.role==='system');
     if(draft===undefined) assert.match(systems[0].content,/4至12字/);
     else assert.deepEqual(systems.map(x=>x.content),draft?['我的模板 1 人']:[]);
     assert.doesNotMatch(messages.at(-1).content,/4至12字|颜值观感|8至20字/);
   }
+});
+
+test('pre-upgrade jobs retain frozen 2+2 slots and the original citation wire when replayed',async()=>{
+  const names=['同学A','同学B','同学C','同学D'];
+  const groups=[names.slice(0,2),names.slice(2)];
+  const h=makeHarness({providerResponses:[...groups,...groups,...groups].map(compactNamedResult)});
+  const job=await namedRoundJob(h,names,{multi_pick:true});
+  delete job.request.source_context;
+  const result=await h.service.execute(job);
+  assert.deepEqual(result.rounds.map(x=>x.generated),[4,4,4]);
+  assert.deepEqual(h.calls.map(c=>JSON.parse(c.messages.at(-1).content).target_names),[...groups,...groups,...groups]);
+  assert.match(h.calls[0].messages.at(-1).content,/\[E1\]/u);
+  assert.deepEqual((await h.service.execute(job)).candidate_ids,result.candidate_ids);
+  assert.equal(h.calls.length,6);
 });

@@ -1,11 +1,11 @@
-import { getCalendarInfo } from './world-runtime.mjs';
+import { getCalendarInfo, parseTimestamp } from './world-runtime.mjs';
 
 export function advanceWorldTime(value, elapsedMinutes) {
   const current = String(value || '').trim();
   if (!current) return '';
-  const date = new Date(current);
-  if (!Number.isFinite(date.getTime())) return current;
-  return new Date(date.getTime() + (Number(elapsedMinutes) || 0) * 60000).toISOString();
+  const timestamp = parseTimestamp(current);
+  if (!Number.isFinite(timestamp)) return current;
+  return new Date(timestamp + (Number(elapsedMinutes) || 0) * 60000).toISOString();
 }
 
 export function formatStoryTime(value, calendar = {}) {

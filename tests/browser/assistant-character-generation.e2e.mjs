@@ -276,10 +276,12 @@ test('browser assistant previews source, confirms a complete character job, and 
     await page.locator('#open-stories-picker').click();
     await page.locator('#story-list button.story-card-main').filter({ hasText: '浏览器助手角色生成验收' }).click();
 
-    await page.locator('#open-story-reader').click();
-    await page.locator('#story-reader-panel').waitFor({ state: 'visible' });
-    await page.locator('#story-reader-content').filter({ hasText: '阿青站在窗边' }).waitFor({ state: 'visible' });
-    await page.locator('#story-reader-return').click();
+    assert.equal(await page.locator('#open-story-reader').count(),0);
+    await page.locator('#open-library-picker').click();
+    await page.locator('#library-unified-documents .story-action-btn').filter({hasText:'阅读'}).first().click();
+    await page.locator('#reader-content').filter({ hasText: '阿青站在窗边' }).waitFor({ state: 'visible' });
+    await page.locator('#open-stories-picker').click();
+    await page.locator('#story-list button.story-card-main').filter({hasText:'浏览器助手角色生成验收'}).click();
     await page.locator('#story-roleplay-panel').waitFor({ state: 'visible' });
     assert.equal(await page.locator('#story-reader-panel').isVisible(), false, 'reader return restores the roleplay pane');
 

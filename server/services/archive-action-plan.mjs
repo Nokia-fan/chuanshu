@@ -208,7 +208,7 @@ function normalizeAction(input) {
       const variable = normalizePatch(patch.variable, new Set(['attitude','relationship']), 'variable');
       if ('attitude' in variable) variable.attitude = text(variable.attitude, 'variable.attitude', 1200);
       if ('relationship' in variable) {
-        const relationship = normalizePatch(variable.relationship, new Set(['affection','trust','familiarity']), 'relationship');
+        const relationship = normalizePatch(variable.relationship, new Set(['affection','trust','familiarity','obedience']), 'relationship');
         for (const [key, value] of Object.entries(relationship)) {
           const number = Number(value);
           if (!Number.isFinite(number) || number < -100 || number > 100) throw new Error(`relationship.${key} 超出范围。`);

@@ -1,8 +1,8 @@
 import { characterLocation as actualCharacterLocation, locationLabel } from './domain/story-location-state.mjs';
 import { sameScene } from './domain/world-runtime.mjs';
 import { characterClothingSummary } from './character-roster.mjs';
-import { inspectCharacterClothing } from './domain/character-state-schema.mjs';
-import { missingCharacterProfile } from './domain/character-profile-contract.mjs';
+import { CHARACTER_CLOTHING_LAYER_LABELS, inspectCharacterClothing } from './domain/character-state-schema.mjs';
+import { describeExpression, missingRuntimeProfile } from './domain/character-profile-contract.mjs?v=20261215_expression';
 
 const instances = new WeakMap();
 
@@ -80,7 +80,7 @@ function searchText(character, world) {
     identityText(character),
     personalityText(character),
     displayValue(character?.temporary?.behavior),
-    displayValue(character?.temporary?.expression),
+    displayValue(describeExpression(character?.temporary)),
     formatLocation(characterLocation(character))
   ].filter(Boolean).join(' ').toLocaleLowerCase();
 }
@@ -92,14 +92,22 @@ function makeElement(document, tagName, className, text) {
   return element;
 }
 
+function instanceDeleteButton(document, character, onRemove) {
+  const button = makeButton(document, '删除角色', 'quiet-button compact roster-delete');
+  button.setAttribute('data-roster-delete', String(character.id));
+  button.setAttribute('title', '从当前存档删除「' + characterName(character) + '」');
+  button.addEventListener('click', () => invoke(onRemove, character, button));
+  return button;
+}
+
 function makeButton(document, label, className = '') {
   const button = makeElement(document, 'button', className, label);
   button.type = 'button';
   return button;
 }
 
-function appendField(document, parent, label, value, { locked = false, onEdit = null } = {}) {
-  const rendered = displayValue(value);
+function appendField(document, parent, label, value, { locked = false, onEdit = null, empty = '' } = {}) {
+  const rendered = displayValue(value) || empty;
   if (!rendered) return false;
   const field = makeElement(document, 'div', 'roster-detail-field');
   field.setAttribute('data-reading-key',label);
@@ -121,10 +129,27 @@ function appendField(document, parent, label, value, { locked = false, onEdit = 
   return true;
 }
 
-function effectSummary(character) {
+function characterMemorySection(document, memories) {
+  const memoryList=makeElement(document,'ol','roster-memory-list');
+  for (const [index,memory] of (memories||[]).entries()) {
+    const text=displayValue(memory?.text??memory);
+    if (!text) continue;
+    const row=makeElement(document,'li','roster-memory-entry');
+    row.setAttribute('data-reading-key',`memory-${memory?.id||index}`);
+    row.append(makeElement(document,'p','',text));
+    if (memory?.time) row.append(makeElement(document,'time','',memory.time));
+    memoryList.append(row);
+  }
+  if (!memoryList.children.length) return null;
+  const section=makeElement(document,'section','roster-character-memories');
+  section.append(makeElement(document,'h4','','角色记忆'),memoryList);
+  return section;
+}
+
+function effectSummary(character, fallback = '无特殊状态') {
   return [character.variable?.effects, character.temporary?.effects].flatMap((effects) => Array.isArray(effects) ? effects : [])
     .filter((effect) => effect?.active)
-    .map((effect) => displayValue(effect.label)).filter(Boolean).join('、') || '无特殊状态';
+    .map((effect) => displayValue(effect.label)).filter(Boolean).join('、') || fallback;
 }
 
 function invoke(callback, ...args) {
@@ -145,6 +170,7 @@ export function renderRoleplayRoster(container, {
   world = {},
   relationshipChanges = [],
   selectedId = null,
+  readMemories,
   onSelect,
   onEdit,
   onPinNpc,
@@ -168,6 +194,7 @@ export function renderRoleplayRoster(container, {
   const otherCharacters = characters.filter((character) => !isSameSceneCharacter(character, world));
 
   const root = makeElement(document, 'div', 'roleplay-roster-view');
+  if (readMemories) root.classList.add('roster-mobile');
   const presentScroll = makeElement(document, 'div', 'roster-present-scroll');
   presentScroll.setAttribute('aria-label', '当前场景角色');
   const followedOtherCharacters = otherCharacters.filter((character) => character?.extra?.chuanshu?.followed === true);
@@ -181,19 +208,21 @@ export function renderRoleplayRoster(container, {
       button.append(makeElement(document, 'strong', 'roster-present-name', name));
       const age = displayValue(character?.fixed?.age);
       const ageText = age && /^\d+(?:\.\d+)?$/.test(age) ? `${age}岁` : age;
-      const meta = [ageText, displayValue(character?.fixed?.mbti)].filter(Boolean).join(' · ');
+      const mbti = displayValue(character?.fixed?.mbti).toUpperCase();
+      const meta = readMemories ? (/^[EI][NS][FT][JP]$/.test(mbti) ? mbti : ageText) : [ageText, displayValue(character?.fixed?.mbti)].filter(Boolean).join(' · ');
       if (meta) button.append(makeElement(document, 'span', 'roster-present-meta', meta));
+      button.addEventListener('click', () => invoke(onSelect, id));
+      presentScroll.append(button);
+      if (readMemories) continue;
       const keywords = [...new Set([
         ...(Array.isArray(character?.fixed?.personalityKeywords) ? character.fixed.personalityKeywords : []),
         ...(Array.isArray(character?.fixed?.identityKeywords) ? character.fixed.identityKeywords : [])
       ].map(displayValue).filter(Boolean))].join('、');
       if (keywords) button.append(makeElement(document, 'span', 'roster-present-keywords', keywords));
-      const expression = displayValue(character?.temporary?.expression);
+      const expression = displayValue(describeExpression(character?.temporary));
       const behavior = displayValue(character?.temporary?.behavior);
       button.append(makeElement(document, 'span', 'roster-present-expression', `表情：${expression || '暂无记录'}`));
       button.append(makeElement(document, 'span', 'roster-present-behavior', `行动：${behavior || '暂无记录'}`));
-      button.addEventListener('click', () => invoke(onSelect, id));
-      presentScroll.append(button);
     }
     for (const character of followedOtherCharacters) {
       const id = String(character.id);
@@ -203,6 +232,13 @@ export function renderRoleplayRoster(container, {
       button.setAttribute('aria-pressed', String(id === String(selectedId)));
       button.style.borderColor = 'var(--accent, #3b82f6)';
       button.style.background = 'rgba(59, 130, 246, 0.04)';
+      button.addEventListener('click', () => invoke(onSelect, id));
+      presentScroll.append(button);
+      if (readMemories) {
+        button.append(makeElement(document,'strong','roster-present-name',`★ ${name}`));
+        button.setAttribute('aria-label',`${name} · 已关注 · 异地`);
+        continue;
+      }
       const titleRow = makeElement(document, 'div', 'roster-followed-title');
       titleRow.append(
         makeElement(document, 'strong', 'roster-present-name', `★ ${name}`),
@@ -215,17 +251,20 @@ export function renderRoleplayRoster(container, {
       if (behavior) button.append(makeElement(document, 'span', 'roster-present-behavior tiny', `行动：${behavior}`));
       const psychology = displayValue(character?.temporary?.psychology);
       if (psychology) button.append(makeElement(document, 'span', 'roster-present-psychology tiny', `心理：${psychology}`));
-      button.addEventListener('click', () => invoke(onSelect, id));
-      presentScroll.append(button);
     }
   } else {
     presentScroll.append(makeElement(document, 'p', 'roster-empty', '当前场景没有角色。'));
   }
 
   const divider = makeElement(document, 'div', 'roster-divider-actions');
-  const otherButton = makeButton(document, `其他场景角色（${otherCharacters.length}）`);
+  const otherLabel = `其他场景角色（${otherCharacters.length}）`;
+  const otherButton = makeButton(document, readMemories ? `异地 ${otherCharacters.length}` : otherLabel);
+  otherButton.setAttribute('aria-label',otherLabel);
   otherButton.setAttribute('aria-haspopup', 'dialog');
-  const detailsButton = makeButton(document, '完整角色资料');
+  otherButton.setAttribute('data-other-character-roster','');
+  const mount = () => mountRoster(container,root,otherButton,otherCharacters,world,{onEdit,onFollow,onMoveToCurrentScene,onGoToCharacterScene,onRemove});
+  const detailsButton = makeButton(document, readMemories ? '资料' : '完整角色资料');
+  detailsButton.setAttribute('aria-label','完整角色资料');
   detailsButton.disabled = !selected;
   detailsButton.addEventListener('click', () => {
     if (selected) invoke(onEdit, selected);
@@ -237,14 +276,16 @@ export function renderRoleplayRoster(container, {
   management.setAttribute('data-reading-key','management');
   if (selected) {
     const selectedName = characterName(selected);
-    selectedScroll.append(makeElement(document, 'h3', 'roster-selected-name', selectedName));
+    const name = makeElement(document, 'h3', 'roster-selected-name', selectedName);
     const details = makeElement(document, 'div', 'roster-selected-fields');
     const heading = makeElement(document, 'div', 'roster-selected-summary');
     const age = displayValue(selected.fixed?.age);
     const ageText = age && /^\d+(?:\.\d+)?$/.test(age) ? `${age}岁` : age;
+    const ageAndMbti = [ageText, displayValue(selected.fixed?.mbti)].filter(Boolean).join(' · ');
     heading.append(makeElement(document, 'p', 'roster-selected-role', selected.fixed?.role || ''));
-    heading.append(makeElement(document, 'p', 'roster-selected-meta', [ageText, displayValue(selected.fixed?.mbti)].filter(Boolean).join(' · ')));
-    heading.append(makeElement(document, 'p', 'roster-selected-place', formatLocation(characterLocation(selected))));
+    heading.append(makeElement(document, 'p', 'roster-selected-meta', ageAndMbti));
+    if (!readMemories || !isSameSceneCharacter(selected,world))
+      heading.append(makeElement(document, 'p', 'roster-selected-place', formatLocation(characterLocation(selected))));
     heading.append(makeElement(document, 'p', 'roster-selected-personality', personalityText(selected)));
     if(selected.temporaryNpc && onPinNpc){
       const pinned=selected.temporaryNpc.pinned===true;
@@ -253,21 +294,40 @@ export function renderRoleplayRoster(container, {
       pin.addEventListener('click',()=>invoke(onPinNpc,selected));
       heading.append(pin);
     }
-    selectedScroll.append(heading);
+    const header=makeElement(document,'div',readMemories?'roster-selected-heading':'roster-selected-title');
+    header.append(name);
+    if (readMemories) header.append(heading);
+    header.append(instanceDeleteButton(document,selected,onRemove));
+    selectedScroll.append(header);
+    if (!readMemories) selectedScroll.append(heading);
     const locks = selected.extra?.chuanshu?.field_locks || {};
     const openEditor = () => invoke(onEdit, selected);
+    const expression = ['表情', describeExpression(selected.temporary), 'temporary.expression'];
+    const psychology = ['心理', selected.temporary?.psychology, 'temporary.psychology'];
+    const heldItem = ['手持物', selected.temporary?.holdingItem, 'temporary.holdingItem'];
+    const pose = [['上半身',selected.temporary?.pose?.upper,'temporary.pose.upper'],['下半身',selected.temporary?.pose?.lower,'temporary.pose.lower']];
+    const behavior = [readMemories?'行动':'行为',selected.temporary?.behavior,'temporary.behavior'];
+    const appendState = ([label,value,path])=>appendField(document,details,label,value,{locked:locks[path]?.locked,onEdit:openEditor});
+    if (readMemories) {
+      [behavior,expression,psychology,...pose,heldItem].forEach(appendState);
+      appendField(document, details, '状态', effectSummary(selected,''));
+      const role = displayValue(selected.fixed?.role);
+      const description = displayValue(selected.fixed?.description);
+      const background = displayValue(selected.fixed?.background);
+      if (description!==role) appendField(document,details,'简介',description);
+      if (background!==description&&background!==role) appendField(document,details,'背景',background);
+    }
     const socialIdentity = displayValue(selected.variable?.socialIdentity);
     if (socialIdentity !== displayValue(selected.fixed?.role)) appendField(document, details, '社会身份', socialIdentity, { locked: locks['variable.socialIdentity']?.locked, onEdit: openEditor });
     appendField(document, details, '外貌', selected.fixed?.appearance, {onEdit:openEditor});
     appendField(document, details, '身材', selected.fixed?.body, {onEdit:openEditor});
-    appendField(document, details, '表情', selected.temporary?.expression, {onEdit:openEditor});
+    if(!readMemories)appendState(expression);
     appendField(document, details, '发色', selected.fixed?.hairColor, { locked: locks['fixed.hairColor']?.locked, onEdit: openEditor });
     appendField(document, details, '发型', selected.variable?.hairStyle, { locked: locks['variable.hairStyle']?.locked, onEdit: openEditor });
-    appendField(document, details, '心理', selected.temporary?.psychology, { locked: locks['temporary.psychology']?.locked, onEdit: openEditor });
-    appendField(document, details, '手持物', selected.temporary?.holdingItem, { locked: locks['temporary.holdingItem']?.locked, onEdit: openEditor });
+    if(!readMemories)[psychology,heldItem].forEach(appendState);
     const relationship = isRecord(selected.variable?.relationship) ? selected.variable.relationship : {};
     appendField(document, details, '关系', [
-      ['好感', relationship.affection], ['信任', relationship.trust], ['熟悉', relationship.familiarity]
+      ['好感', relationship.affection], ['信任', relationship.trust], ['熟悉', relationship.familiarity], ['服从', relationship.obedience??0]
     ].filter(([, value]) => typeof value === 'number').map(([label, value]) => `${label} ${value}`).join(' · '));
     const recent = Array.isArray(world.messages) ? world.messages : [];
     const lastTurn = recent.findLast(message=>message.type==='narrative')?.turn_id;
@@ -275,7 +335,7 @@ export function renderRoleplayRoster(container, {
       ?.state_changes?.find(item=>item.path==='variable.relationship' && item.character_id===String(selected.id));
     const delta=relationshipChanges.find(item=>item.character_id===String(selected.id))?.delta;
     if(update||delta){
-      const changes=Object.entries({affection:'好感',trust:'信任',familiarity:'熟悉'}).flatMap(([key,label])=>{
+      const changes=Object.entries({affection:'好感',trust:'信任',familiarity:'熟悉',obedience:'服从'}).flatMap(([key,label])=>{
         const diff=delta ? delta[key] : update.after?.[key]-(update.before?.[key]??0);
         return Number.isFinite(diff)&&diff ? [label+' '+(diff>0?'+':'')+diff] : [];
       });
@@ -283,27 +343,40 @@ export function renderRoleplayRoster(container, {
     }
     appendField(document, details, '亲密次数', selected.variable?.intimacy?.totalCount);
     appendField(document, details, '态度', selected.variable?.attitude, { locked: locks['variable.attitude']?.locked, onEdit: openEditor });
-    appendField(document, details, '行为', selected.temporary?.behavior, { locked: locks['temporary.behavior']?.locked, onEdit: openEditor });
-    appendField(document, details, '上半身', selected.temporary?.pose?.upper, { locked: locks['temporary.pose.upper']?.locked, onEdit: openEditor });
-    appendField(document, details, '下半身', selected.temporary?.pose?.lower, { locked: locks['temporary.pose.lower']?.locked, onEdit: openEditor });
+    if(!readMemories)[behavior,...pose].forEach(appendState);
     const clothingLocks = Object.entries(locks).filter(([k, v]) => k.startsWith('variable.clothing.') && v?.locked);
-    const clothingSummary = characterClothingSummary(inspectCharacterClothing(selected.variable?.clothing)).text;
-    appendField(document, details, '服饰', clothingSummary || (clothingLocks.length ? '暂无记录' : ''), {
-      locked: clothingLocks.length > 0,
-      onEdit: openEditor
-    });
-    appendField(document, details, '状态', effectSummary(selected));
+    const worn = selected.variable?.clothing;
+    const clothing = inspectCharacterClothing(worn);
+    const notedEmpty = key => clothing.format==='layered' && Object.hasOwn(worn,key) && !String(worn[key]??'').trim();
+    if (readMemories) {
+      if (typeof selected.temporary?.pose==='string') appendField(document,details,'姿态',selected.temporary.pose);
+      for (const [layer,label] of Object.entries(CHARACTER_CLOTHING_LAYER_LABELS)) {
+        const locked=locks[`variable.clothing.${layer}`]?.locked;
+        appendField(document,details,label,clothing.layers?.[layer],{locked,onEdit:openEditor,empty:notedEmpty(layer)?'无':locked?'空白':''});
+      }
+      if (clothing.format==='legacy') appendField(document,details,'衣着',clothing.legacy_text);
+      if (clothing.format==='invalid') appendField(document,details,'衣着','衣装资料需在角色卡中核对。');
+    } else {
+      const empty = Object.entries(CHARACTER_CLOTHING_LAYER_LABELS).filter(([key])=>notedEmpty(key)).map(([,label])=>label);
+      const outfit = [characterClothingSummary(clothing).text, empty.length ? '无'+empty.join('、') : ''].filter(Boolean).join(' · ');
+      appendField(document, details, '服饰', outfit || (clothingLocks.length ? '暂无记录' : ''), {
+        locked: clothingLocks.length > 0,
+        onEdit: openEditor
+      });
+    }
+    if(!readMemories)appendField(document, details, '状态', effectSummary(selected));
     selectedScroll.append(details);
+    if (readMemories) {
+      const memories=characterMemorySection(document,readMemories(selected));
+      if (memories) selectedScroll.append(memories);
+    }
 
     const detailActions = makeElement(document, 'div', 'roster-selected-actions');
     const followed = selected.extra?.chuanshu?.followed === true;
     const followButton = makeButton(document, followed ? '取消关注' : '关注');
     followButton.setAttribute('aria-pressed', String(followed));
     followButton.addEventListener('click', () => invoke(onFollow, String(selected.id), !followed));
-    const removeButton = makeButton(document, '移出名册');
-    removeButton.classList.add('danger');
-    removeButton.addEventListener('click', () => invoke(onRemove, selected));
-    detailActions.append(followButton, removeButton);
+    (readMemories ? divider : detailActions).append(followButton);
 
     const bindLabel = makeElement(document, 'label', 'roster-bind-label', '玩家身份');
     const bindSelect = document.createElement('select');
@@ -324,7 +397,7 @@ export function renderRoleplayRoster(container, {
     detailActions.append(bindLabel);
     management.append(detailActions);
 
-    const missing = missingCharacterProfile(selected);
+    const missing = missingRuntimeProfile(selected);
     if (missing.length) {
       const preparation = makeElement(document, 'div', 'roster-profile-preparation');
       preparation.append(makeElement(document, 'p', 'roster-profile-preparation-message', `有 ${missing.length} 项资料可补充，按需生成。`));
@@ -357,9 +430,30 @@ export function renderRoleplayRoster(container, {
   management.append(intervalSection);
   selectedScroll.append(management);
 
-  root.append(presentScroll, divider, selectedScroll);
-  container.append(root);
+  if(readMemories){
+    const toolbar=makeElement(document,'div','roster-mobile-toolbar');
+    toolbar.append(presentScroll,divider);
+    root.append(toolbar,selectedScroll);
+  }else root.append(presentScroll, divider, selectedScroll);
+  mount();
+}
 
+function mountRoster(container,root,otherButton,otherCharacters,world,actions) {
+  const instance = { root };
+  instances.set(container,instance);
+  container.append(root);
+  otherButton.addEventListener('click',()=>{
+    if (!instance.dialog) {
+      const other = makeOtherCharactersDialog(container.ownerDocument,otherCharacters,world,actions);
+      instance.dialog = other.dialog;
+      instance.openOther = other.open;
+      container.append(other.dialog);
+    }
+    instance.openOther();
+  });
+}
+
+function makeOtherCharactersDialog(document,otherCharacters,world,{onEdit,onFollow,onMoveToCurrentScene,onGoToCharacterScene,onRemove}) {
   const dialog = document.createElement('dialog');
   dialog.className = 'picker-dialog roster-other-dialog';
   dialog.setAttribute('aria-label', '其他场景角色');
@@ -422,7 +516,7 @@ export function renderRoleplayRoster(container, {
       invoke(onGoToCharacterScene, character);
     });
 
-    actions.append(viewButton, followButton, moveToSceneButton, goToSceneButton);
+    actions.append(viewButton, followButton, moveToSceneButton, goToSceneButton, instanceDeleteButton(document,character,onRemove));
     entry.append(summary, actions);
     list.append(entry);
     dialogRows.push({ element: entry, text: searchText(character, world) });
@@ -440,15 +534,14 @@ export function renderRoleplayRoster(container, {
     }
     empty.hidden = visibleCount > 0;
   });
-  otherButton.addEventListener('click', () => {
+  function open() {
     searchInput.value = '';
     for (const row of dialogRows) row.element.hidden = false;
     empty.hidden = dialogRows.length > 0;
     if (typeof dialog.showModal === 'function') dialog.showModal();
     else dialog.setAttribute('open', '');
     searchInput.focus();
-  });
+  }
 
-  container.append(dialog);
-  instances.set(container, { root, dialog });
+  return {dialog,open};
 }

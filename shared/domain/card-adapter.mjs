@@ -275,7 +275,7 @@ function fromGrouped(card, id, state, diagnostics) {
     role: Object.hasOwn(fixed, "role") ? clone(fixed.role) : "",
     description: Object.hasOwn(fixed, "description") ? clone(fixed.description) : "",
     background: Object.hasOwn(fixed, "background") ? clone(fixed.background) : "",
-    firstMessage: Object.hasOwn(fixed, "firstMessage") ? clone(fixed.firstMessage) : "",
+    ...(Object.hasOwn(fixed, "firstMessage") ? { firstMessage: clone(fixed.firstMessage) } : {}),
     profile,
     location: Object.hasOwn(temporary, "location") ? clone(temporary.location) : {},
     present: Object.hasOwn(temporary, "present") ? clone(temporary.present) : true,
@@ -351,7 +351,7 @@ function toGrouped(flat, state, diagnostics) {
     role: Object.hasOwn(flat, "role") ? clone(flat.role) : "",
     description: Object.hasOwn(flat, "description") ? clone(flat.description) : "",
     background: Object.hasOwn(flat, "background") ? clone(flat.background) : "",
-    firstMessage: Object.hasOwn(flat, "firstMessage") ? clone(flat.firstMessage) : "",
+    ...(Object.hasOwn(flat, "firstMessage") ? { firstMessage: clone(flat.firstMessage) } : {}),
   };
   if (Object.hasOwn(flat, "gender")) fixed.gender = clone(flat.gender);
   else if (isRecord(flat.extra) && isRecord(flat.extra.chuanshu) && Object.hasOwn(flat.extra.chuanshu, "gender")) {

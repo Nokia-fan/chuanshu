@@ -1,9 +1,10 @@
+import { pathToFileURL } from 'node:url';
 import { PromptService } from './server/services/prompt-service.mjs';
+import { STYLE_KEY, getStoryStyles, saveStoryStyle } from './server/services/story-style-service.mjs';
 import { createServer } from 'node:http';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { config } from './server/config.mjs';
 import { SqliteClient } from './server/storage/sqlite-client.mjs';
 import { BlobStore } from './server/storage/blob-store.mjs';
@@ -12,6 +13,7 @@ import { loadOrCreateSecretKey } from './server/security/secrets.mjs';
 import { sendJson, sendEmpty, sendBytes, readJson, readBytes } from './server/http/response.mjs';
 import { HttpError, errorPayload } from './server/http/errors.mjs';
 import { DocumentService } from './server/services/document-service.mjs';
+import { SourceIntegrationService } from './server/services/source-integration-service.mjs';
 import { LibraryService } from './server/services/library-service.mjs';
 import { ConnectionService } from './server/services/connection-service.mjs';
 import { ProviderClient } from './server/services/provider-client.mjs';
@@ -20,6 +22,7 @@ import { QueryService } from './server/services/query-service.mjs';
 import { StoryMemoryService } from './server/services/story-memory-service.mjs';
 import { StoryService } from './server/services/story-service.mjs';
 import { CardService } from './server/services/card-service.mjs';
+import { CardRevisionService } from './server/services/card-revision-service.mjs';
 import { CharacterRuntimeService } from './server/services/character-runtime-service.mjs';
 import { GenerationService } from './server/services/generation-service.mjs';
 import { ChapterNavigationDraftService } from './server/services/chapter-navigation-draft-service.mjs';
@@ -120,6 +123,8 @@ export async function createRuntime(runtimeConfig=config) {
   const storyPrefetch=new StoryPrefetchService({db,blobs,stories,jobs});
   stories.prefetch=storyPrefetch;
   const generations=new GenerationService({db,library,documents,cards,connections,provider,jobs,stories});
+  const cardRevisions=new CardRevisionService({jobs,connections,provider,stories,cards,generations,archiveCommands});
+  const sourceIntegrations=new SourceIntegrationService({db,documents});
   const navigationDrafts=new ChapterNavigationDraftService({db,stories,jobs,connections,provider});
   const characterRuntime=new CharacterRuntimeService({stories,jobs,connections,provider,db});
   const queries=new QueryService({db,jobs,provider,connections,library,cards,stories,prompts,archiveCommands,generations});
@@ -130,6 +135,7 @@ export async function createRuntime(runtimeConfig=config) {
     story_prefetch:(job)=>storyPrefetch.execute(job),
     query:(job)=>queries.execute(job),
     generation:(job)=>generations.execute(job),
+    card_revision:(job)=>cardRevisions.execute(job),
     chapter_navigation_draft:(job)=>navigationDrafts.execute(job),
     character_inference:(job)=>generations.executeInference(job),
     character_runtime:(job)=>characterRuntime.execute(job),
@@ -142,13 +148,13 @@ export async function createRuntime(runtimeConfig=config) {
   storyMemory.queue = queue;
   stories.queue = queue;
   await queue.recover();
-  const server=createServer((request,response)=>handle(request,response,{runtimeConfig,db,localOwnerId,library,documents,cards,connections,provider,jobs,queue,stories,storyMemory,archiveCommands,storyPrefetch,queries,generations,navigationDrafts,characterRuntime,backups}));
+  const server=createServer((request,response)=>handle(request,response,{runtimeConfig,db,localOwnerId,library,documents,cards,connections,provider,jobs,queue,stories,storyMemory,archiveCommands,storyPrefetch,queries,generations,cardRevisions,sourceIntegrations,navigationDrafts,characterRuntime,backups}));
   server.on('clientError',(_error,socket)=>socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'));
   return {server,db,ownerId:localOwnerId,library,documents,cards,connections,provider,prompts,jobs,queue,stories,storyMemory,archiveCommands,storyPrefetch,queries,generations,navigationDrafts,characterRuntime,backups};
 }
 
 async function handle(request,response,services) {
-  const {runtimeConfig,db,localOwnerId,library,documents,cards,connections,provider,jobs,queue,stories,storyMemory,archiveCommands,storyPrefetch,queries,generations,navigationDrafts,characterRuntime,backups}=services;
+  const {runtimeConfig,db,localOwnerId,library,documents,cards,connections,provider,jobs,queue,stories,storyMemory,archiveCommands,storyPrefetch,queries,generations,cardRevisions,sourceIntegrations,navigationDrafts,characterRuntime,backups}=services;
   const started=Date.now();
   const requestId=randomUUID();
   let keepOpen=false;
@@ -169,7 +175,7 @@ async function handle(request,response,services) {
     if(segments[0]==='assets'&&request.method==='GET'){
       const asset=segments.slice(1).join('/');
       if(!asset||asset.includes('..')||asset.includes('\\'))throw new HttpError(404,'not_found','文件不存在。');
-      const allowed=new Set(['request-recovery.mjs','chapter-segments-view.mjs','portrait-sidebar-layout.mjs','portrait-sidebar-layout.css','app.mjs','story-turn-submission.mjs','story-message-window.mjs','archive-editor.mjs','prompt-editor.mjs','status-notifications.mjs','memory-compression-diagnostics.mjs','story-location-view.mjs','story-calendar-controls.mjs','domain/story-time.mjs','domain/request-duration.mjs','styles.css','favicon.svg','roleplay-roster-view.mjs','intimacy-editor.mjs','domain/character-profile-contract.mjs','domain/character-context-policy.mjs','domain/source-cursor-marks.mjs','domain/story-location-state.mjs','character-roster.mjs','domain/card-adapter.mjs','domain/source-text.mjs','domain/source-window.mjs','domain/world-runtime.mjs','domain/character-visibility.mjs','domain/character-state-schema.mjs','domain/character-state-projection.mjs','domain/character-state-patch.mjs','domain/story-turn-projection.mjs']);
+      const allowed=new Set(['composer-viewport.mjs','request-recovery.mjs','chapter-segments-view.mjs','portrait-sidebar-layout.mjs','portrait-sidebar-layout.css','app.mjs','story-turn-submission.mjs','story-message-window.mjs','archive-editor.mjs','prompt-editor.mjs','story-text-styles.mjs','status-notifications.mjs','memory-compression-diagnostics.mjs','story-location-view.mjs','story-calendar-controls.mjs','domain/story-time.mjs','domain/request-duration.mjs','styles.css','favicon.svg','roleplay-roster-view.mjs','intimacy-editor.mjs','domain/character-profile-contract.mjs','domain/character-context-policy.mjs','domain/source-cursor-marks.mjs','domain/story-location-state.mjs','character-roster.mjs','domain/card-adapter.mjs','domain/source-text.mjs','domain/source-window.mjs','domain/world-runtime.mjs','domain/character-visibility.mjs','domain/character-state-schema.mjs','domain/character-state-projection.mjs','domain/story-memory-visibility.mjs','domain/character-state-patch.mjs','domain/story-turn-projection.mjs']);
       if(!allowed.has(asset))throw new HttpError(404,'not_found','文件不存在。');
       const fileUrl=asset.startsWith('domain/')?new URL(`./shared/${asset}`,import.meta.url):new URL(`./public/${asset}`,import.meta.url);
       const bytes=await readFile(fileUrl);
@@ -186,8 +192,9 @@ async function handle(request,response,services) {
     const json=async()=>readJson(request,runtimeConfig.maxJsonBytes);
 
     if(api[0]==='health'&&method==='GET'){
-      const integrity=await db.get('PRAGMA quick_check');
-      status=200;sendJson(response,status,{status:integrity?.quick_check==='ok'?'ok':'degraded',runtime:process.version,sqlite:integrity?.quick_check||'unknown',time:new Date().toISOString()});return;
+      const ready=await db.get('SELECT 1 AS ready');
+      const ok=ready?.ready===1;
+      status=ok?200:503;sendJson(response,status,{status:ok?'ok':'degraded',runtime:process.version,sqlite:ok?'ok':'unknown',time:new Date().toISOString()});return;
     }
     if(api[0]==='capabilities'&&method==='GET'){
       status=200;sendJson(response,status,{api_version:'v1',web_schema_version:WEB_SCHEMA_VERSION,node:process.version,sqlite:'node:sqlite via worker',authentication:false,local_mode:true,setup_required:false,features:{reader:true,workspaces:true,stories:true,story_turns:true,story_prefetch:true,story_world_lifecycle:true,story_archive_assistant:true,source_scope_preview:true,character_artifacts:true,character_templates:true,provider_connection:true,chat:true,generation_candidates:true,character_field_inference:true,chapter_preparation:false,portable_backup:true,full_bundle:false,semantic_embeddings:false,legacy_migration:false,rumu_parity:false,mobile_device_verified:false}});return;
@@ -275,8 +282,17 @@ async function handle(request,response,services) {
       if(api.length===4&&api[2]==='workspaces'&&method==='DELETE'){
         await library.detachDocument(ownerId,api[3],api[1]);status=204;sendEmpty(response,status);return;
       }
+      if(api.length===3&&api[2]==='reslice'&&method==='POST'){
+        const body=await json();
+        if(!['preview','apply'].includes(body?.mode))throw new HttpError(400,'chapter_plan_invalid','请选择预览或应用。');
+        const result=await documents.reindexChapters(ownerId,body.workspace_id,api[1],body.source_revision,{mode:body.mode,plan_id:body.plan_id});
+        status=200;
+        sendJson(response,status,body.mode==='preview' ? result : {source_revision:result.document.source_revision,chapter_count:result.chapter_count,reused:result.reused});
+        return;
+      }
+
       if(api.length===3&&api[2]==='chapters'&&method==='GET'){
-        status=200;sendJson(response,status,await library.listChapters(ownerId,api[1],{offset:url.searchParams.get('offset'),limit:url.searchParams.get('limit')}));return;
+        status=200;sendJson(response,status,await library.listChapters(ownerId,api[1],{storyId:url.searchParams.get('story_id'),offset:url.searchParams.get('offset'),limit:url.searchParams.get('limit')}));return;
       }
       if(api.length===3&&api[2]==='search'&&method==='GET'){
         status=200;sendJson(response,status,await library.searchDocument(ownerId,api[1],url.searchParams.get('q')||'',url.searchParams.get('limit')));return;
@@ -341,6 +357,23 @@ async function handle(request,response,services) {
     if(api[0]==='stories'&&api[2]==='prepare-characters'&&method==='POST'){const result=await characterRuntime.enqueue(ownerId,api[1],await json());queue.wake();status=202;sendJson(response,status,result);return;}
     if(api[0]==='generation-jobs'&&api.length===1&&method==='POST'){
       const result=await generations.enqueue(ownerId,await json());queue.wake();status=202;sendJson(response,status,result);return;
+    }
+    if(api[0]==='card-revisions'&&api.length===1&&method==='POST'){
+      const job=await cardRevisions.enqueue(ownerId,await json());
+      queue.wake();status=202;sendJson(response,status,{job_id:job.id,status:job.status});return;
+    }
+    if(api[0]==='card-revisions'&&api.length===3&&api[2]==='confirm'&&method==='POST'){
+      const result=await cardRevisions.apply(ownerId,api[1]);
+      status=200;sendJson(response,status,result);return;
+    }
+    if(api[0]==='source-integrations'&&api.length===2&&method==='POST'){
+      if(api[1]==='preview'){
+        status=200;sendJson(response,status,await sourceIntegrations.preview(ownerId,await json()));return;
+      }
+      if(api[1]==='apply'){
+        const result=await sourceIntegrations.apply(ownerId,await json());
+        status=result.reused?200:201;sendJson(response,status,result);return;
+      }
     }
     if(api[0]==='candidates'&&api.length===2&&method==='GET'){
       status=200;sendJson(response,status,await generations.getCandidate(ownerId,api[1]));return;
@@ -415,7 +448,19 @@ async function handle(request,response,services) {
       if(api.length===4&&api[2]==='chapter-navigation'&&api[3]==='confirm'&&method==='POST'){status=200;sendJson(response,status,await stories.confirmSegmentNavigation(ownerId,api[1],await json()));return;}
       if(api.length===3&&api[2]==='timeline'&&method==='GET'){status=200;sendJson(response,status,await stories.timeline(ownerId,api[1]));return;}
       if(api.length===3&&api[2]==='messages'&&method==='GET'){
-        status=200;sendJson(response,status,await stories.getMessagePage(ownerId,api[1],{limit:url.searchParams.get('limit'),before:url.searchParams.get('before')||'',includeSummary:url.searchParams.get('include_summary')==='1'}));return;
+        const limit=url.searchParams.get('limit');
+        const before=url.searchParams.get('before')||'';
+        const includeSummary=url.searchParams.get('include_summary')==='1';
+        const head=includeSummary&&!before?await db.get(`SELECT s.current_revision_id,s.generation_epoch,s.updated_at,
+          (SELECT GROUP_CONCAT(c.scope_key||':'||c.updated_at) FROM story_memory_derived_cache c WHERE c.story_id=s.id AND c.branch_id=s.current_branch_id) AS memory_revision
+          FROM sessions s WHERE s.id=? AND s.owner_id=? AND s.deleted_at IS NULL`,[api[1],ownerId]):null;
+        const etag=head?`"${createHash('sha256').update(JSON.stringify([1,ownerId,api[1],limit,head])).digest('hex')}"`:'';
+        const cacheHeaders=etag?{etag,'cache-control':'private, no-cache',vary:'Cookie, Authorization'}:{};
+        if(etag&&String(request.headers['if-none-match']||'').split(',').some(value=>value.trim()===etag)){
+          status=304;sendEmpty(response,status,cacheHeaders);return;
+        }
+        const page=await stories.getMessagePage(ownerId,api[1],{limit,before,includeSummary});
+        status=200;sendJson(response,status,page,page.story?.current_revision_id===head?.current_revision_id?cacheHeaders:{});return;
       }
       if(api.length===3&&api[2]==='assistant-request-preview'&&method==='POST'){status=200;sendJson(response,status,await queries.previewStoryAssistantRequest(ownerId,api[1],await json()));return;}
       if(api.length===3&&api[2]==='assistant-messages'&&method==='GET'){
@@ -449,12 +494,39 @@ async function handle(request,response,services) {
       }
       if(api.length===3&&api[2]==='source-map'&&method==='GET'){
         const story=await stories.get(ownerId,api[1]);const cursor=story.state.cursor;
-        const current=cursor.active_window || (cursor.chapter_end ? cursor.last_consumed_window : null);
+        const advanced=url.searchParams.get('advance_policy')==='codepoints';
+        const source=await stories.sourceContext(ownerId,story,advanced?'codepoints':'auto',{
+          window:cursor.active_window || (cursor.chapter_end ? cursor.last_consumed_window : null),authorView:true
+        });
+        const current=source.window;
         const range=current?.consumption_range;
-        const preview=await storyPrefetch.lookaheadForTurn(ownerId,story,current,Number(story.state.settings.lookahead_rounds??2),{authorView:true});
-        const ranges=[...(range?[{...range,kind:'current'}]:[]),...preview.map((item)=>({...item,kind:'preview'}))];const indices=[...new Set(ranges.map((item)=>Number(item.chapter_index)))];const chapters=[];
-        for(const index of indices){const chapter=await db.get('SELECT id,codepoint_length FROM chapters WHERE document_id=? AND source_revision=? AND chapter_index=?',[story.document_id,story.state.source_binding.document_revision,index]);if(!chapter)continue;chapters.push({...await documents.getChapterText(ownerId,chapter.id,0,chapter.codepoint_length),current_ranges:ranges.filter((item)=>item.kind==='current'&&Number(item.chapter_index)===index),preview_ranges:ranges.filter((item)=>item.kind==='preview'&&Number(item.chapter_index)===index)});}
-        status=200;sendJson(response,status,{story_id:story.id,story_revision:story.revision,chapters});return;
+        const ranges=[...(range?[{...range,kind:advanced?'model':'current'}]:[]),...source.lookahead.map((item)=>({...item,kind:'preview'}))];
+        if(source.continuation)ranges.push({...source.continuation.consumption_range,kind:'model'});
+        if (url.searchParams.has('display_size')) {
+          const size=Number(url.searchParams.get('display_size'));
+          const chapterIndex=Number(url.searchParams.get('display_chapter')??range?.chapter_index??cursor.chapter_index);
+          const offset=Number(url.searchParams.get('display_offset')??range?.start??cursor.next_offset??0);
+          const direction=url.searchParams.get('display_direction')??'forward';
+          if (!Number.isSafeInteger(size)||size<100||size>12000||!Number.isSafeInteger(chapterIndex)||chapterIndex<0||!Number.isSafeInteger(offset)||offset<0||!['forward','backward'].includes(direction))
+            throw new HttpError(416,'source_display_range_invalid','原文显示窗口范围无效。');
+          const page=await documents.readSourcePage(ownerId,story.document_id,story.state.source_binding.document_revision,{chapterIndex,offset,size,backward:direction==='backward'});
+          const chapters=page.chapters.map(chapter=>{
+            const marks = kind => ranges.filter(item=>Number(item.chapter_index)===chapter.chapter_index&&item.kind===kind)
+              .map(item=>({start:item.start-chapter.start,end:item.end-chapter.start}));
+            return {...chapter,current_ranges:marks('current'),preview_ranges:marks('preview'),model_ranges:marks('model')};
+          });
+          status=200;sendJson(response,status,{story_id:story.id,story_revision:story.revision,chapters,model_window:range?{range}:null,
+            display:{start:page.start,end:page.end,previous:page.previous,next:page.next,size}});return;
+        }
+        const indices=[...new Set(ranges.map((item)=>Number(item.chapter_index)))];const chapters=[];
+        for(const index of indices){
+          const chapter=await db.get('SELECT id,codepoint_length FROM chapters WHERE document_id=? AND source_revision=? AND chapter_index=?',[story.document_id,story.state.source_binding.document_revision,index]);
+          if(!chapter)continue;
+          const chapterRanges=ranges.filter(item=>Number(item.chapter_index)===index);
+          chapters.push({...await documents.getChapterText(ownerId,chapter.id,0,chapter.codepoint_length),
+            current_ranges:chapterRanges.filter(item=>item.kind==='current'),preview_ranges:chapterRanges.filter(item=>item.kind==='preview'),model_ranges:chapterRanges.filter(item=>item.kind==='model')});
+        }
+        status=200;sendJson(response,status,{story_id:story.id,story_revision:story.revision,chapters,model_window:current?{range,text:current.text}:null});return;
       }
       if(api.length===3&&api[2]==='prefetch'&&method==='POST'){
         const result=await storyPrefetch.enqueue(ownerId,{...await json(),session_id:api[1]});queue.wake();status=202;sendJson(response,status,result);return;
@@ -474,7 +546,14 @@ async function handle(request,response,services) {
       if(api.length===4&&api[2]==='checkpoints'&&method==='PATCH'){status=200;sendJson(response,status,await stories.renameCheckpoint(ownerId,api[1],api[3],await json()));return;}
       if(api.length===4&&api[2]==='checkpoints'&&method==='DELETE'){status=200;sendJson(response,status,await stories.deleteCheckpoint(ownerId,api[1],api[3],await json()));return;}
       if(api.length===5&&api[2]==='checkpoints'&&api[4]==='restore'&&method==='POST'){status=200;sendJson(response,status,await stories.restoreCheckpoint(ownerId,api[1],api[3],await json()));return;}
-      if(api.length===3&&api[2]==='undo'&&method==='POST'){status=200;sendJson(response,status,await stories.undoTurn(ownerId,api[1],await json().catch(()=>({}))));return;}
+      if(api.length===3&&api[2]==='redo'&&method==='POST'){
+        const restored=await stories.redoTurn(ownerId,api[1],await json());
+        status=200;sendJson(response,status,{id:restored.id,revision:restored.revision});return;
+      }
+      if(api.length===3&&api[2]==='undo'&&method==='POST'){
+        const restored=await stories.undoTurn(ownerId,api[1],await json().catch(()=>({})));
+        status=200;sendJson(response,status,url.searchParams.get('compact')==='1'?{id:restored.id,revision:restored.revision}:restored);return;
+      }
       if(api.length===3&&api[2]==='edits'&&method==='POST'){status=200;sendJson(response,status,await stories.edit(ownerId,api[1],await json()));return;}
     }
     if(api[0]==='connections'){
@@ -482,7 +561,16 @@ async function handle(request,response,services) {
         const rows=await connections.list(ownerId);
         const active=await db.get("SELECT value_json FROM preferences WHERE owner_id=? AND key='active_connection_id'",[ownerId]);
         const activeId=active?JSON.parse(active.value_json):'';
-        status=200;sendJson(response,status,rows.map((row)=>({...row,active:row.id===activeId})));return;
+        const effective=rows.find(row=>row.enabled&&row.id===activeId)?.id || rows.find(row=>row.enabled)?.id;
+        const defaults=await connections.generationDefaults(ownerId,url.searchParams.get('workspace_id'));
+        status=200;sendJson(response,status,rows.map((row)=>({...row,active:row.id===activeId,story_default:row.id===(defaults.chat||effective),generation_custom:row.id===defaults.custom})));return;
+      }
+      if(api.length===3&&api[1]==='generation'&&api[2]==='default'&&method==='PATCH'){
+        const {connection_id:id}=await json();
+        if(typeof id!=='string')throw new HttpError(400,'invalid_connection','请选择连接。');
+        if(id)await connections.snapshot(ownerId,id,'chat');
+        await db.run("INSERT INTO preferences(owner_id,key,value_json,revision,updated_at) VALUES(?,'generation_connection_id',?,1,?) ON CONFLICT(owner_id,key) DO UPDATE SET value_json=excluded.value_json,revision=preferences.revision+1,updated_at=excluded.updated_at",[ownerId,JSON.stringify(id),new Date().toISOString()]);
+        status=200;sendJson(response,status,{saved:true});return;
       }
       if(api.length===1&&method==='POST'){status=201;sendJson(response,status,await connections.save(ownerId,await json()));return;}
       if(api.length===2&&api[1]==='import-local'&&method==='POST'){
@@ -500,12 +588,22 @@ async function handle(request,response,services) {
         queue.wake();status=202;sendJson(response,status,{job_id:job.id,status:job.status});return;
       }
     }
+    if(api[0]==='story-styles'&&api.length===1){
+      if (method === 'GET' || method === 'PUT') {
+        const data = method === 'GET' ? await getStoryStyles(db,ownerId) : await saveStoryStyle(db,ownerId,await json());
+        if (url.searchParams.get('view') === 'titles') {
+          const editId = method === 'GET' ? url.searchParams.get('edit') : data.changed_id;
+          data.items = data.items.map(({id,name,text}) => id === editId ? {id,name,text} : {id,name});
+        }
+        status=200; sendJson(response,status,data); return;
+      }
+    }
     if(api[0]==='prompts'&&api.length===1){
       if(method==='GET'){status=200;sendJson(response,status,await provider.prompts.get(ownerId));return;}
       if(method==='PUT'){status=200;sendJson(response,status,await provider.prompts.save(ownerId,await json()));return;}
     }
     if(api[0]==='preferences'){
-      if(method==='GET'){const rows=await db.all('SELECT key,value_json,revision,updated_at FROM preferences WHERE owner_id=? ORDER BY key',[ownerId]);status=200;sendJson(response,status,Object.fromEntries(rows.map((row)=>[row.key,{value:JSON.parse(row.value_json),revision:row.revision,updated_at:row.updated_at}])));return;}
+      if(method==='GET'){const rows=await db.all('SELECT key,value_json,revision,updated_at FROM preferences WHERE owner_id=? AND key<>? ORDER BY key',[ownerId,STYLE_KEY]);status=200;sendJson(response,status,Object.fromEntries(rows.map((row)=>[row.key,{value:JSON.parse(row.value_json),revision:row.revision,updated_at:row.updated_at}])));return;}
       if(method==='PATCH'){
         const body=await json();
         for(const [key,value]of Object.entries(body)){
@@ -590,6 +688,8 @@ async function handle(request,response,services) {
     }
     throw new HttpError(404,'not_found','接口不存在。');
   }catch(error){
+    if(error.code==='ENOSPC'||error.code==='SQLITE_FULL'||error.message==='database or disk is full')
+      error=new HttpError(507,'storage_full','服务器存储空间不足，写入失败。');
     status=Number.isInteger(error.status)?error.status:500;
     if(!response.headersSent)sendJson(response,status,errorPayload(error,requestId));
     else response.destroy();
@@ -603,8 +703,22 @@ async function handle(request,response,services) {
 if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
   if(!['127.0.0.1','::1','localhost'].includes(config.host)||config.publicOrigin||config.trustedProxy)throw new Error('Password-free mode only supports direct loopback access; do not configure a public origin or trusted proxy.');
   const runtime=await createRuntime(config);
-  runtime.server.listen(config.port,config.host,()=>{
-    process.stdout.write(`穿书网页版运行于 http://${config.host}:${config.port}；数据位于 ${config.dataDir}\n`);
+  runtime.server.once('error',(error)=>{
+    if (error.code!=='EADDRINUSE') throw error;
+    console.error('端口 '+config.port+' 已被占用。请先检查穿书是否已经启动，或设置 CHUANSHU_WEB_PORT 后重试。');
+    process.exit(1);
+  });
+  runtime.server.listen(config.port,config.host,async()=>{
+    const host=config.host==='::1'?'[::1]':config.host;
+    const address='http://'+host+':'+runtime.server.address().port;
+    console.log('穿书网页版运行于 '+address+'，数据位于 '+config.dataDir);
+    if (process.platform==='win32' && process.argv.includes('--open') && process.env.CHUANSHU_WEB_NO_BROWSER!=='1') {
+      const {spawn}=await import('node:child_process');
+      const explorer=path.join(process.env.SystemRoot || 'C:\\Windows','explorer.exe');
+      const opener=spawn(explorer,[address],{stdio:'ignore',windowsHide:true});
+      opener.on('error',()=>console.log('请在浏览器中打开 '+address));
+      opener.unref();
+    }
   });
   const stop=async()=>{
     runtime.server.close();

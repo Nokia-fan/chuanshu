@@ -1,4 +1,4 @@
-import { normalizeLocation, resolveRegisteredLocation, sameScene } from './world-runtime.mjs';
+import { normalizeLocation, normalizeLocationRegistry, resolveRegisteredLocation, sameScene } from './world-runtime.mjs';
 
 function inputLocation(value) {
   if (typeof value === 'string' || Array.isArray(value)) return {path:value};
@@ -19,6 +19,33 @@ export function characterLocation(character, registry = []) {
   const root = canonicalStoryLocation(character?.location, registry);
   if (root.path.length || root.locationId || root.sceneId) return root;
   return canonicalStoryLocation(character?.temporary?.location, registry);
+}
+
+export function placeNewRosterCharacter(world, character) {
+  const registry = world.locationRegistry || [];
+  const own = characterLocation(character, registry);
+  const home = canonicalStoryLocation(character.variable?.residentLocation, registry);
+  let location = [own, home].find(place => place.path.length || place.locationId || place.sceneId);
+  if (!location) {
+    const name = String(character.fixed?.name || character.name || '角色').slice(0, 80);
+    const occupied = new Set([world.location, ...registry, ...(world.characters || []).map(item => characterLocation(item, registry))]
+      .map(place => canonicalStoryLocation(place, registry)).filter(place => place.path.length === 1).map(place => place.path[0]));
+    const label = `${name}所在处`;
+    let place = label;
+    for (let suffix = 2; occupied.has(place); suffix += 1) place = `${label} ${suffix}`;
+    const path = [place];
+    if (registry.length) {
+      const [entry] = normalizeLocationRegistry([{id:`roster_${character.id}`, name:place, path, source:'story'}]);
+      registry.push(entry);
+    }
+    location = canonicalStoryLocation({path}, registry);
+  }
+  character.location = structuredClone(location);
+  character.temporary ||= {};
+  character.temporary.location = structuredClone(location);
+  character.sceneParticipation = {
+    mode: character.present !== false && sameScene(location, world.location, world.useSceneIds !== false, registry) ? 'local' : 'none'
+  };
 }
 
 export function locationLabel(value, registry = [], separator = ' / ') {
