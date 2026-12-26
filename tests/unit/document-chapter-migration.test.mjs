@@ -34,6 +34,13 @@ test('joined titles corroborate each other across Chinese and full-width ordinal
   assert.equal(isChapterHeading('第一章风起'), false);
 });
 
+test('full-width outer chapter numbers keep a quoted story in the chapter body', () => {
+  const text = '第１００章 旧书\n翻开书页\n第５章 往事\n书中故事\n第１０１章 归途\n回家';
+  const chapters = sliceDocumentChapters(text);
+  assert.deepEqual(chapters.map(c => c.title), ['第１００章 旧书', '第１０１章 归途']);
+  assert.equal(chapters[0].text, '翻开书页 第５章 往事 书中故事');
+});
+
 test('sliceDocumentChapters detects prefix duplicate chapters without dropping content', () => {
   const text = [
     '第1章 死亡降临',

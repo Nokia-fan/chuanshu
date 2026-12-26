@@ -40,7 +40,7 @@ function numberedTitle(value,match) {
   if (/^白+$/u.test(ordinal) || /[。；;]$/u.test(suffix)) return null;
   const joined=!!suffix && !punctuation.test(suffix);
   if (joined && (suffix.length>30 || /^(?:的|中|里|时|所|讲|写|提到|说到|开始讲|已经|结束后)/u.test(suffix))) return null;
-  return {title:value,ordinal,weak:joined && !volume && !prefix};
+  return {title:value,ordinal:ordinal.normalize('NFKC'),weak:joined && !volume && !prefix};
 }
 export function isChapterHeading(line) {
   if(typeof line!=='string')return false;
@@ -51,7 +51,7 @@ export function isChapterHeading(line) {
 // Only promote two otherwise weak titles if their ordinals form a run.
 // Never rewrite the title or use this conversion to sort the source lines.
 function runOrdinal(ordinal) {
-  const digits = ordinal.normalize('NFKC').replace(/[〇零一二三四五六七八九]/gu,
+  const digits = ordinal.replace(/[〇零一二三四五六七八九]/gu,
     digit => String(digit === '〇' ? 0 : '零一二三四五六七八九'.indexOf(digit)));
   if (/^\d+$/u.test(digits)) return Number(digits);
   const tens = /^([1-9]?)十([1-9]?)$/u.exec(digits);
