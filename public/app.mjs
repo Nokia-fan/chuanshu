@@ -1,4 +1,7 @@
 import { createTextStyleEditor } from './story-text-styles.mjs?v=20261214_start_place';
+import {
+  excerptKey, matchesExcerpt, readExcerpts, selectedPassage, selectExcerpt, updateExcerpts,
+} from './reader-excerpts.mjs';
 import { renderChapterSegments } from './chapter-segments-view.mjs';
 import { handleStoryTurnSubmission, isStoryTurnResultUnknown, clearUnknownSubmissionMarker } from './story-turn-submission.mjs?v=20261211_source_01';
 import { initPortraitSidebar } from './portrait-sidebar-layout.mjs';
@@ -1557,6 +1560,8 @@ function resetBookTools(){
   state.readerText='';
   state.readerEnd=0;
   $('#reader-content').replaceChildren();
+  $('#reader-bar').hidden = true;
+  $('#excerpt-dialog').close();
   $('#chapter-picker-search').value='';
   $('#story-chapter-picker-batch')?.remove();
   $('#reader-search-input').value='';
@@ -1683,6 +1688,8 @@ async function openDocument(documentId,{creating=false,storyOpening=false,initia
   renderDocuments();
   $('#current-document-label').textContent=doc.title;
   $('#reader-title').textContent=doc.title;
+  $('#reader-bar').hidden = false;
+  $('#excerpt-chapter').textContent = doc.title;
   $('#library-picker-dialog')?.close();
   $('#bookmark-button').disabled=!first;
   $('#reader-search-toggle').disabled=!first;
@@ -1702,7 +1709,7 @@ async function openDocument(documentId,{creating=false,storyOpening=false,initia
 const readerPanel=$('#main-panel');
 let pendingReaderPosition=null;
 const readerLoadStart=offset=>Math.max(0,offset-5000);
-async function openChapter(index, offset = 0, findRange = null, prefetched=null) {
+async function openChapter(index, offset = 0, findRange = null, prefetched = null, excerpt = null) {
   const chapter = state.chapters.find((item) => item.chapter_index === Number(index));
   if (!chapter) return;
   const generation=++chapterGeneration;
@@ -1722,6 +1729,7 @@ async function openChapter(index, offset = 0, findRange = null, prefetched=null)
   state.chapter = chapter;
   $('#chapter-select').value = String(chapter.chapter_index);
   $('#chapter-position').textContent = chapterPositionLabel(chapter);
+  $('#excerpt-chapter').textContent = chapterDisplayName(chapter);
   state.readerLength = Number(chapter.codepoint_length) || 0;
   state.readerStart=loadFrom;
   state.readerText = result.text;
@@ -1732,6 +1740,7 @@ async function openChapter(index, offset = 0, findRange = null, prefetched=null)
   setHidden($('#next-chapter-from-reader'), state.readerEnd < state.readerLength || chapter.chapter_index >= state.chapters.length - 1);
   pendingReaderPosition={generation,target:target-loadFrom};
   applyReaderPosition();
+  if (excerpt) selectExcerpt(readerArticle, excerpt, loadFrom);
   await updateBookmarkButton().catch(() => {});
 }
 function applyReaderPosition() {
@@ -1741,6 +1750,134 @@ function applyReaderPosition() {
   readerPanel.scrollTop=0;
   if(position.target>0)locateNovelText($('#reader-content'),position.target);
   saveReaderProgress().catch(()=>{});
+}
+
+const excerptDialog = $('#excerpt-dialog');
+const excerptButton = $('#excerpt-open');
+const readerArticle = $('#reader-content');
+let excerptSession = 0;
+let pressedRange;
+function readerRange() {
+  const selection = window.getSelection();
+  return selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+}
+// Touch and mouse focus may collapse the selection before click.
+excerptButton.addEventListener('pointerdown', () => { pressedRange = readerRange(); });
+excerptButton.addEventListener('click', event => {
+  const range = event.detail && pressedRange ? pressedRange : readerRange();
+  pressedRange = null;
+  openExcerpts(range);
+});
+readerArticle.addEventListener('keydown', event => {
+  if (event.altKey && event.key.toLowerCase() === 'x') {
+    event.preventDefault();
+    openExcerpts(readerRange());
+  }
+});
+
+function openExcerpts(range) {
+  if (state.activeView !== 'reader' || !state.workspaceId || !state.document || excerptDialog.open) return;
+  const session = ++excerptSession;
+  let pending = null;
+  function cancelNavigation() {
+    if (pending) pending.button.disabled = false;
+    pending = null;
+  }
+  const key = excerptKey(state.workspaceId, state.document.id);
+  const list = $('#excerpt-list');
+  const status = $('#excerpt-status');
+  const draft = $('#excerpt-draft');
+  const save = $('#excerpt-save');
+  const chapter = state.chapter;
+  const generation = chapterGeneration;
+  const current = () => session === excerptSession && excerptDialog.open && generation === chapterGeneration &&
+    state.activeView === 'reader' && key === excerptKey(state.workspaceId, state.document?.id);
+  status.textContent = '';
+  draft.hidden = true;
+  $('#excerpt-title').textContent = state.document.title + ' · 摘录';
+  excerptDialog.onclose = () => {
+    if (excerptDialog.open) return;
+    list.replaceChildren();
+    draft.querySelector('blockquote').textContent = '';
+    save.onclick = null;
+  };
+  excerptDialog.showModal();
+
+  function render() {
+    list.replaceChildren();
+    let items;
+    try { items = readExcerpts(key); }
+    catch (error) { status.textContent = error.message; return; }
+    if (!items.length) list.append(node('p', 'muted', '还没有摘录。'));
+    for (const item of items) {
+      const target = state.chapters.find(c => c.id === item.chapterId && c.source_revision === item.revision);
+      const row = node('article');
+      const position = item.title + ' · 第 ' + (item.start + 1).toLocaleString() + ' 字';
+      const open = node('button', 'secondary-button compact', target ? '回到原文' : '章节已变更或移除');
+      open.disabled = !target;
+      open.onclick = async () => {
+        cancelNavigation();
+        const navigation = { button: open };
+        pending = navigation;
+        open.disabled = true;
+        status.textContent = '';
+        try {
+          const start = readerLoadStart(item.start);
+          const page = await request('/api/v1/chapters/' + encodeURIComponent(target.id) + '/text?start=' + start);
+          if (pending !== navigation || !current()) return;
+          if (page.start !== start || !matchesExcerpt(item, page)) {
+            status.textContent = '原文已变化，无法定位。摘录仍保留在本机。';
+            return;
+          }
+          excerptDialog.close();
+          await openChapter(target.chapter_index, item.start, null, page, item);
+        } catch {
+          if (pending === navigation && current()) status.textContent = '无法读取章节，请稍后重试。摘录仍保留在本机。';
+        } finally {
+          if (pending === navigation) cancelNavigation();
+        }
+      };
+      const remove = node('button', 'quiet-button compact', '删除');
+      remove.onclick = async () => {
+        cancelNavigation();
+        if (!await askConfirm('删除这条摘录？', position, '删除') || !current()) return;
+        try {
+          updateExcerpts(key, item, true);
+          status.textContent = '已删除摘录。';
+          render();
+          excerptDialog.querySelector('.icon-button').focus();
+        } catch (error) { status.textContent = error.message; }
+      };
+      const actions = node('div', 'inline-actions');
+      actions.append(open, remove);
+      row.append(node('div', 'muted tiny', position), node('blockquote', '', item.quote), actions);
+      list.append(row);
+    }
+  }
+
+  render();
+  if (!chapter || chapter.document_id !== state.document.id) return;
+  try {
+    const passage = selectedPassage(readerArticle, range, state.readerText, state.readerStart);
+    if (!passage) return;
+    const item = {
+      ...passage, chapterId: chapter.id, revision: chapter.source_revision, title: chapterDisplayName(chapter),
+    };
+    draft.querySelector('blockquote').textContent = item.quote;
+    draft.hidden = false;
+    save.focus();
+    save.onclick = () => {
+      if (!current()) return;
+      cancelNavigation();
+      try {
+        const added = updateExcerpts(key, item);
+        draft.hidden = true;
+        status.textContent = added ? '已保存在此浏览器。' : '这段原文已摘录。';
+        render();
+        list.querySelector('button:enabled')?.focus({ preventScroll: true });
+      } catch (error) { status.textContent = error.message; }
+    };
+  } catch (error) { status.textContent = error.message; }
 }
 
 async function documentBookmarks() {
@@ -1796,8 +1933,9 @@ function renderReaderText() {
   renderNovelText($('#reader-content'), state.readerText, state.readerStart > 0);
 }
 function readerTopInset() {
-  const bar=$('#reader-view .book-switch');
-  return bar && !bar.hidden ? bar.offsetHeight+6 : 4;
+  const bar=$('#reader-bar');
+  const padding = parseFloat(getComputedStyle(readerPanel).paddingTop);
+  return padding + (bar && !bar.hidden ? bar.offsetHeight + 10 : 4);
 }
 // Locate the first visible line in the original Unicode text. This also
 // works for a whole chapter stored as one paragraph, or a partly loaded one.

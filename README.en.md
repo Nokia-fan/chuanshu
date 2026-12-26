@@ -23,6 +23,7 @@ Pick a scene to see the result on GitHub, or [download two sample texts](https:/
 A messenger hands you a letter with a broken seal. Someone at the port in a different book might recognize it. Switch books under **原文** in the side panel and keep playing in the same save, with your cast, relationships and conversation intact.
 
 - **Search across books.** Select or exclude chapters, or run a regular expression across several books in the workspace. Preview the passages and check source coverage.
+- **Save an excerpt.** Select up to 500 characters in the reader, choose 摘录 (Alt + X when the text has focus), then 保存选段. Choose 回到原文 to return to the exact passage. If the chapter split changes, the quote stays readable but the old position may be unavailable. Excerpts are plain text in this browser, scoped to the workspace and book. Clearing site data removes them.
 - **Revise a character.** Fill gaps or describe which existing details to change. Review the result before applying it.
 - **Control the pace.** Set the amount of source text sent to the model separately from what you scroll through. Use a fixed step or let the model choose how many Unicode code points to advance.
 - **Change your mind.** Undo an edit or a turn and restore it before making another change.
