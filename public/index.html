@@ -81,7 +81,11 @@
             <div><p class="eyebrow">SOURCE READER</p><h1 id="reader-title">选择一部作品</h1></div>
             <div class="toolbar-actions"><button id="bookmark-button" class="secondary-button" disabled>☆ 书签</button><button id="reader-search-toggle" class="secondary-button" disabled>查找</button></div>
           </div>
-          <label class="book-switch" hidden>切换作品<select data-book-switch="reader" aria-label="切换阅读作品"></select></label>
+          <div id="reader-bar" hidden>
+            <label class="book-switch" hidden>切换作品<select data-book-switch="reader" aria-label="切换阅读作品"></select></label>
+            <span id="excerpt-chapter" class="muted"></span>
+            <button id="excerpt-open" title="在原文中按 Alt + X 打开摘录" aria-keyshortcuts="Alt+X" class="secondary-button compact" type="button" aria-haspopup="dialog">摘录</button>
+          </div>
           <div id="reader-search" class="search-row hidden"><input id="reader-search-input" type="search" placeholder="在当前作品中查找"><button id="reader-search-button" class="secondary-button">查找</button></div>
           <div id="search-results" class="search-results hidden"></div>
           <div class="reader-controls"><button id="chapter-prev" class="icon-button" aria-label="上一章">‹</button><select id="chapter-select" aria-label="当前章节"></select><button id="chapter-next" class="icon-button" aria-label="下一章">›</button><span id="chapter-position" class="muted tiny"></span></div>
@@ -620,6 +624,20 @@
     <label class="chapter-picker-search">查找章节<input id="chapter-picker-search" type="search" placeholder="章节名或序号"></label>
     <div class="chapter-picker-layout"><div id="story-chapter-picker-list" class="story-chapter-picker-list"></div><section id="story-chapter-picker-detail" class="story-chapter-picker-detail"><p class="muted">选择要跳转或生成角色的章节。</p></section></div>
   </dialog>
+  <dialog id="excerpt-dialog" class="picker-dialog" aria-labelledby="excerpt-title">
+    <div class="picker-dialog-header">
+      <div><p class="eyebrow">EXCERPTS</p><h2 id="excerpt-title">本书摘录</h2></div>
+      <button class="icon-button" type="button" data-close-dialog="excerpt-dialog" aria-label="关闭">×</button>
+    </div>
+    <p class="muted tiny">选中原文后点「摘录」，每次最多 500 字。摘录仅保存在此浏览器，使用同一浏览器的人也能看到。</p>
+    <div id="excerpt-draft" hidden>
+      <blockquote></blockquote>
+      <button id="excerpt-save" class="primary-button compact" type="button">保存选段</button>
+    </div>
+    <p id="excerpt-status" role="status"></p>
+    <div id="excerpt-list"></div>
+  </dialog>
+
   <dialog id="story-bookmarks-dialog" class="picker-dialog story-bookmarks-dialog" aria-labelledby="story-bookmarks-dialog-title">
     <div class="picker-dialog-header"><div><p class="eyebrow">BOOKMARKS</p><h2 id="story-bookmarks-dialog-title">书签</h2></div><button class="icon-button" type="button" data-close-dialog="story-bookmarks-dialog" aria-label="关闭">×</button></div>
     <div id="story-bookmarks-list" class="story-bookmarks-list"><p class="muted">加载书签…</p></div>
