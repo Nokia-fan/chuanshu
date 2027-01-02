@@ -1,7 +1,8 @@
 import { parentPort, workerData } from 'node:worker_threads';
-import { readFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, mkdirSync, statfsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { compactBatch, unpack } from './retention.mjs';
 
 mkdirSync(dirname(workerData.path), { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(workerData.path);
@@ -39,14 +40,48 @@ for (const receiptRow of checkpointCreationReceipts) {
     if (typeof receipt?.id === 'string' && receipt.id) markManualCheckpoint.run(receipt.id, receiptRow.story_id);
   } catch {}
 }
+db.function('story_unpack', { deterministic: true }, unpack);
+// Keep raw SQL predicates and rowid ordering intact. JSON operators need the
+// original payload inside SQLite, while projections (including aliases and
+// SELECT *) are decoded before leaving this worker.
+function decodeRow(row, prepared) {
+  if (row) for (const key of Object.keys(row)) {
+    if (typeof row[key] !== 'string' || !row[key].startsWith('{"__cs20_gzip_v1":')) continue;
+    const origin = prepared.columns().find(column => column.name === key);
+    if ((origin?.table === 'session_revisions' && origin.column === 'state_json') ||
+        (origin?.table === 'jobs' && origin.column === 'result_json')) row[key] = unpack(row[key]);
+  }
+  return row;
+}
+let scheduled;
+function scheduleRetention() {
+  if (scheduled || process.env.CHUANSHU_RETENTION === 'off') return;
+  scheduled = setTimeout(() => {
+    scheduled = undefined;
+    try {
+      const space = statfsSync(dirname(workerData.path));
+      if (space.bavail * space.bsize < 512 * 1024 * 1024) return;
+      if (db.prepare("SELECT 1 FROM jobs WHERE status IN ('queued','running','validating') LIMIT 1").get()) {
+        scheduleRetention();
+        return;
+      }
+      if (compactBatch(db, { limit: 2 }).scanned === 2) scheduleRetention();
+    } catch (err) {
+      console.warn('Story retention deferred', err.code ?? 'RETENTION_ERROR');
+    }
+  }, 30000);
+  scheduled.unref();
+}
 parentPort.postMessage({ ready: true });
 
 function execute(statement) {
-  const prepared = db.prepare(statement.sql);
+  const sql = statement.sql.replace(/(\b(?:json_extract|json_each|instr)\s*\(\s*)((?:\w+\.)?(?:state_json|result_json))(?=\s*[,\)])/gi, '$1story_unpack($2)');
+  const prepared = db.prepare(sql);
   const params = statement.params ?? [];
-  if (statement.mode === 'get') return prepared.get(...params) ?? null;
-  if (statement.mode === 'all') return prepared.all(...params);
+  if (statement.mode === 'get') return decodeRow(prepared.get(...params), prepared) ?? null;
+  if (statement.mode === 'all') return prepared.all(...params).map(row => decodeRow(row, prepared));
   const result = prepared.run(...params);
+  if (/\b(?:insert\s+into\s+session_revisions|update\s+jobs\s+set\s+status='ready')/i.test(sql)) scheduleRetention();
   const changes = Number(result.changes);
   if (statement.expectChanges != null && changes !== statement.expectChanges) {
     throw Object.assign(new Error(`Expected ${statement.expectChanges} changed rows, received ${changes}`), { code: 'EXPECT_CHANGES' });
@@ -114,6 +149,7 @@ parentPort.on('message', (message) => {
     } else if (command.type === 'integrity') {
       value = db.prepare('PRAGMA integrity_check').all();
     } else if (command.type === 'close') {
+      clearTimeout(scheduled);
       db.close();
       parentPort.postMessage({ id, ok: true, value: true });
       parentPort.close();
