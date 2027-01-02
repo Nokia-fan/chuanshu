@@ -21,7 +21,7 @@ export function compactBatch(db, { limit = 4 } = {}) {
   try {
     db.exec(`
       CREATE INDEX IF NOT EXISTS retention_turn_window ON session_revisions
-        (session_id,branch_id,revision DESC,id,created_at)
+        (session_id,branch_id,revision DESC,id)
         WHERE kind IN ('turn_advance','turn_stay');
       CREATE INDEX IF NOT EXISTS retention_receipts ON turn_receipts
         (revision_id,session_id,job_id,owner_id) WHERE status='committed';
@@ -35,7 +35,7 @@ export function compactBatch(db, { limit = 4 } = {}) {
     `);
     const candidates = db.prepare(`
       WITH ranked_turns AS (
-        SELECT id, session_id, branch_id, revision, created_at,
+        SELECT id, session_id, branch_id, revision,
           row_number() OVER (PARTITION BY session_id, branch_id ORDER BY revision DESC) AS turn_rank
         FROM session_revisions
         WHERE kind IN ('turn_advance', 'turn_stay')
@@ -48,18 +48,19 @@ export function compactBatch(db, { limit = 4 } = {}) {
           AND NOT EXISTS (SELECT 1 FROM checkpoints c WHERE c.revision_id = r.id)
           AND NOT EXISTS (SELECT 1 FROM navigation_refs n WHERE n.revision_id = r.id)
       ), candidates AS (
-        SELECT 'revision' AS kind, r.id, r.created_at
+        SELECT 'revision' AS kind, r.id, r.revision
         FROM cold_turns r
         WHERE NOT EXISTS (SELECT 1 FROM story_retention_scanned x WHERE x.kind = 'revision' AND x.id = r.id)
         UNION ALL
-        SELECT 'job', j.id, r.created_at
-        FROM turn_receipts t
-        JOIN cold_turns r ON r.id = t.revision_id AND r.session_id = t.session_id
-        JOIN jobs j ON j.id = t.job_id AND j.owner_id = t.owner_id
+        SELECT 'job', j.id, r.revision
+        FROM cold_turns r
+        CROSS JOIN turn_receipts t INDEXED BY retention_receipts
+          ON r.id = t.revision_id AND r.session_id = t.session_id
+        CROSS JOIN jobs j ON j.id = t.job_id AND j.owner_id = t.owner_id
         WHERE t.status = 'committed' AND j.kind = 'story_turn' AND j.status = 'ready'
           AND NOT EXISTS (SELECT 1 FROM story_retention_scanned x WHERE x.kind = 'job' AND x.id = j.id)
       )
-      SELECT DISTINCT kind, id, created_at FROM candidates ORDER BY created_at, id, kind LIMIT ?
+      SELECT DISTINCT kind, id, revision FROM candidates ORDER BY revision, id, kind LIMIT ?
     `).all(HOT_TURNS, limit);
     stats.scanned = candidates.length;
     const readRevision = db.prepare('SELECT state_json AS payload FROM session_revisions WHERE id = ?');

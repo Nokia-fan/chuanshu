@@ -8,6 +8,8 @@ mkdirSync(dirname(workerData.path), { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(workerData.path);
 db.exec('PRAGMA foreign_keys = ON; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
 db.exec(readFileSync(new URL('./schema.sql', import.meta.url), 'utf8'));
+// Queue recovery looks up an operation by job, without an owner predicate.
+db.exec('CREATE INDEX IF NOT EXISTS retention_pending_operations ON assistant_operations(job_id,status)');
 function ensureColumn(table, column, definition) {
   const columns = db.prepare(`PRAGMA table_info(${table})`).all();
   if (!columns.some((item) => item.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
